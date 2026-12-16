@@ -175,7 +175,7 @@ class ConnectorReader(SnowflakeSQL):
         der = key.private_bytes(serialization.Encoding.DER, serialization.PrivateFormat.PKCS8, serialization.NoEncryption())
         return snowflake.connector.connect(account=self.sf["account"], user=self.sf["user"], private_key=der,
                                            role=self.sf["role"], warehouse=self.sf["warehouse"],
-                                           session_parameters={"QUERY_TAG": "incr-build-console"})
+                                           session_parameters={"QUERY_TAG": "agg-build-console"})
 
     def run(self, sql):
         if self._con is None:
