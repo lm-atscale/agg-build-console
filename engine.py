@@ -7,6 +7,11 @@ Authorization header, never stored in a file, logged, returned to the browser or
 Targets:  live  the engine in the config
           mock  no engine; simulated aggregates for trying the UI
 
+Rolling aggregate builds (rolling.enabled in the config): trigger_gated starts an incremental batch with isDataReady=true,
+which waits for each readiness-gated dataset (is_readiness_gated in the model) to be signalled; readiness() reads the
+batch's gate and signal() marks one dataset ready. Released aggregates build at once but go live only when the whole
+batch ends. While a batch waits, the engine refuses any other batch on the model (409).
+
 Guard (check_catalog): the tools work on one catalog only: catalog.name (and catalog.id if pinned; names starting
 with catalog.name if allow_prefix). Catalogs in catalog.refuse are refused by name and id. Builds are incremental
 only by default: trigger_incremental hard-codes isFullBuild=false. trigger_full sends isFullBuild=true only when the
@@ -28,6 +33,7 @@ try:
 except ImportError:  # not on Windows: environment only
     winreg = None
 
+ENDED = {"done", "failed", "cancelled", "canceled"}   # batchStatus of a finished batch (dataset readiness endpoint)
 BUSY = {"inprogress", "in_progress", "new", "pending", "building", "running", "queued", "done"}  # "done" = built, not yet activated
 FAILED = {"failed", "error", "cancelled", "canceled", "blocked"}
 
@@ -83,6 +89,15 @@ def norm_instance(i, name=None):
         "build_ms": st.get("buildDuration"), "rows": st.get("numberOfRows"), "message": (i.get("message") or "")[:160],
         "definition": i.get("definitionId"),
     }
+
+
+def norm_readiness(r, bid=None):
+    """The readiness endpoint's answer in the console's shape."""
+    r = r if isinstance(r, dict) else {}
+    return {"batch": r.get("batchId") or bid, "status": (r.get("batchStatus") or "").lower() or None,
+            "waiting": r.get("aggregatesWaiting") or 0, "released": r.get("aggregatesReleased") or 0,
+            "datasets": [{"id": d.get("datasetId"), "name": d.get("datasetName"), "status": d.get("status"), "source": d.get("source"),
+                          "at": d.get("statusAt")} for d in r.get("datasets") or []]}
 
 
 def check_catalog(cfg, cat, matches):
@@ -179,8 +194,13 @@ class Engine:
     # -- aggregates ------------------------------------------------------------------------------------------
     def aggregates(self):
         cid = self.catalog()["id"]
-        r = self.call("GET", "/v1/aggregates?catalogId=%s&size=200" % cid)
-        rows = r.get("data", r) if isinstance(r, dict) else r
+        rows = []
+        for p in range(1, 51):   # pages start at 1 and hold at most 100 (page=0 or size=200 gives HTTP 400 on some engines)
+            r = self.call("GET", "/v1/aggregates?catalogId=%s&page=%d&size=100" % (cid, p))
+            d = r.get("data", r) if isinstance(r, dict) else r
+            rows += d
+            if len(d) < 100:
+                break
         out = []
         for a in rows:
             if a.get("catalogId") not in (None, cid):
@@ -224,7 +244,42 @@ class Engine:
         r = self.call("GET", "/v1/aggregates/instances?catalogId=%s&batchId=%s&size=100" % (self.catalog()["id"], bid))
         return [norm_instance(i) for i in (r.get("data", []) if isinstance(r, dict) else r)]
 
-    # -- trigger (the only call that changes state) ------------------------------------------------------------
+    # -- rolling aggregate builds: read the gate ---------------------------------------------------------------
+    def gated_datasets(self):
+        """Datasets flagged is-readiness-gated in the deployed model (the catalog export), by name. Empty means a gated
+        batch builds at once: the flag is missing (an sml-cli older than 2026.12 drops it without an error)."""
+        exp = self.call("GET", "/v1/catalogs/%s/export" % self.catalog()["id"], timeout=120)
+        ds = exp.get("data-sets") or []
+        ds = ds.get("data-set", ds) if isinstance(ds, dict) else ds
+        return sorted(d.get("name") for d in ds if (d.get("physical") or {}).get("is-readiness-gated"))
+
+    def readiness(self, bid):
+        """The gate of one batch: {batch, status, waiting, released, datasets: [{id, name, status, source, at}]}.
+        A batch that never gated has no datasets and zero counts."""
+        return norm_readiness(self.call("GET", "/v1/dataset-readiness/batches/%s" % bid), bid)
+
+    # -- calls that change state ------------------------------------------------------------------------------
+    def signal(self, dataset_id):
+        """Mark one dataset Ready in every gated batch waiting on it. Returns the batch ids it reached. An empty list means
+        no batch was waiting: the engine keeps nothing for later batches."""
+        r = self.call("POST", "/v1/dataset-readiness/datasets/%s/ready" % dataset_id)
+        return [b.get("batchId") for b in ((r or {}).get("affectedBatches") or [])] if isinstance(r, dict) else []
+
+    def trigger_gated(self, wait_minutes):
+        """Start a gated incremental batch (isDataReady=true, waitReadyTime=wait_minutes). Same guard as trigger_incremental."""
+        cat = self.catalog(refresh=True)
+        busy = [a["label"] for a in self.aggregates() if a["status"] in BUSY]
+        if busy:
+            raise Refused("aggregates already in progress: %s" % ", ".join(busy))
+        w = int(wait_minutes)
+        if w < 1:
+            raise Refused("rolling.wait_minutes must be at least 1")
+        path = "/v1/aggregates-batch/catalogs/%s/models/%s?isFullBuild=false&isDataReady=true&waitReadyTime=%d" % (cat["id"], cat["model_id"], w)
+        assert "isFullBuild=false" in path and "isFullBuild=true" not in path
+        resp = self.call("POST", path, {"gracePeriodOverrides": dict(self.cfg.build["grace_overrides"] or {})})
+        bid = ((resp or {}).get("batch") or {}).get("id") if isinstance(resp, dict) else None
+        return {"batch": bid, "gated": True, "wait_minutes": w}
+
     def trigger_incremental(self):
         cat = self.catalog(refresh=True)  # re-check the guard right before the call
         busy = [a["label"] for a in self.aggregates() if a["status"] in BUSY]
@@ -255,12 +310,18 @@ class MockEngine:
     """Simulated engine: 6 aggregates that build over about a minute after a trigger. No network."""
 
     NAMES = ["agg_day_region", "agg_day_store", "agg_day_product", "agg_month_region", "agg_day_product_store", "d_product_group"]
+    DATASETS = {"agg_day_region": "fact_sales", "agg_day_store": "fact_sales", "agg_day_product": "fact_sales",
+                "agg_month_region": "fact_sales", "agg_day_product_store": "fact_returns", "d_product_group": "fact_returns"}
+    DS_IDS = {"fact_sales": "mockds00-0000-5000-8000-000000000001", "fact_returns": "mockds00-0000-5000-8000-000000000002",
+              "dim_product": "mockds00-0000-5000-8000-000000000003"}
 
     def __init__(self, cfg, catalog_name=None):
         self.cfg = cfg
         self.target, self.catalog_name, self.host_label = "mock", catalog_name or cfg.catalog["name"], "mock engine (no network)"
         self._lock = threading.Lock()
         self._batches = []  # (batch id, start, [(name, start offset s, duration s, rows, fail)])
+        self._gates = {}    # gated batch id -> {"deadline": datetime, "ready": {dataset: signal time or None}}
+        self.speed = 1.0    # selftest: aggregate durations are multiplied by this
         now = datetime.now(timezone.utc) - timedelta(hours=2)
         self._batches.append(self._plan(now, done=True))
 
@@ -274,23 +335,47 @@ class MockEngine:
     def _plan(self, start, done=False):
         bid = "mock%04x-%s" % (random.randint(0, 65535), "0000-4000-8000-%012x" % random.randint(0, 2 ** 48))
         plan, off = [], 2.0
+        fail = getattr(self, "fail_next", None)
+        self.fail_next = None
         for i, n in enumerate(self.NAMES):
-            dur = random.uniform(6, 25) * (3 if "product_store" in n else 1)
-            plan.append((n, off, dur, random.randint(10, 500000), False))
+            dur = random.uniform(6, 25) * (3 if "product_store" in n else 1) * self.speed
+            plan.append((n, off * self.speed, dur, random.randint(10, 500000), n == fail))
             off += random.uniform(1, 6)
         return (bid, start, plan)
 
+    def _release_times(self, bid, now):
+        """Gated batch: when each aggregate may start (its dataset's signal, or the deadline), None while it waits."""
+        g = self._gates[bid]
+        out = {}
+        for n, ds in self.DATASETS.items():
+            t = g["ready"].get(ds)
+            out[n] = t if t is not None else (g["deadline"] if now >= g["deadline"] else None)
+        return out
+
     def _state(self, entry, now):
         bid, start, plan = entry
-        out = []
+        rel = self._release_times(bid, now) if bid in self._gates else None
+        rows_out = []
         for i, (n, off, dur, rows, fail) in enumerate(plan):
-            s, e = start + timedelta(seconds=off), start + timedelta(seconds=off + dur)
+            base = start if rel is None else rel.get(n)
+            if base is None:
+                rows_out.append((i, n, rows, "new", None, None, dur))
+                continue
+            s, e = base + timedelta(seconds=off), base + timedelta(seconds=off + dur)
             if now < s:
-                st, s2, e2 = "new", None, None
+                rows_out.append((i, n, rows, "new", None, None, dur))
             elif now < e:
-                st, s2, e2 = "inprogress", s, None
+                rows_out.append((i, n, rows, "inprogress", s, None, dur))
             else:
-                st, s2, e2 = ("failed" if fail else "active"), s, e
+                rows_out.append((i, n, rows, "failed" if fail else "active", s, e, dur))
+        if rel is not None and any(r[3] in ("new", "inprogress") for r in rows_out):
+            # a gated batch activates as a whole: built aggregates wait as "done" until every one has built
+            rows_out = [r if r[3] != "active" else r[:3] + ("done",) + r[4:] for r in rows_out]
+        elif rel is not None and any(r[3] == "failed" for r in rows_out):
+            # one failure fails the whole gated batch: nothing goes live
+            rows_out = [r[:3] + ("failed",) + r[4:] for r in rows_out]
+        out = []
+        for i, n, rows, st, s2, e2, dur in rows_out:
             out.append({"instance": "%s-%d" % (bid[:8], i), "status": st, "batch": bid, "table": "as_agg_%08x_%s" % (i, n),
                         "label": n, "start": iso(s2), "end": iso(e2), "build_ms": int(dur * 1000) if e2 else None,
                         "rows": rows if e2 else None, "message": "Activated by batch [%s]" % bid if e2 else "", "definition": "def-%d" % i,
@@ -308,6 +393,55 @@ class MockEngine:
 
     def batch_instances(self, bid):
         return [x for x in self.instances() if x["batch"] == bid]
+
+    def gated_datasets(self):
+        return sorted(set(self.DATASETS.values()))
+
+    def readiness(self, bid):
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            entry = next((b for b in self._batches if b[0] == bid), None)
+            if entry is None:
+                raise ApiError(404, "No batch has this ID")
+            st = self._state(entry, now)
+            if bid not in self._gates:
+                return norm_readiness({"batchId": bid, "batchStatus": "inprogress" if any(x["status"] in BUSY for x in st) else "done"})
+            g = self._gates[bid]
+            timed_out = now >= g["deadline"]
+            ds = []
+            for name in sorted(set(self.DATASETS.values())):
+                at = g["ready"].get(name)
+                ready = at is not None or timed_out   # like the engine: after the timeout every dataset reads Ready from ApiCall
+                ds.append({"datasetId": self.DS_IDS[name], "datasetName": name, "status": "Ready" if ready else "NotReady",
+                           "source": "ApiCall", "statusAt": iso(at or (g["deadline"] if timed_out else None))})
+            ds.append({"datasetId": self.DS_IDS["dim_product"], "datasetName": "dim_product", "status": "AlwaysReady", "source": "Immutable"})
+            waiting = sum(1 for x in st if x["status"] == "new" and not x["start"] and not timed_out
+                          and g["ready"].get(self.DATASETS[x["label"]]) is None)
+            status = "waitingforreadiness" if waiting else ("inprogress" if any(x["status"] in BUSY for x in st) else
+                                                            "failed" if any(x["status"] in FAILED for x in st) else "done")
+            return norm_readiness({"batchId": bid, "batchStatus": status, "aggregatesWaiting": waiting,
+                                   "aggregatesReleased": len(st) - waiting, "datasets": ds})
+
+    def signal(self, dataset_id):
+        name = next((k for k, v in self.DS_IDS.items() if v == dataset_id), None)
+        now = datetime.now(timezone.utc)
+        hit = []
+        with self._lock:
+            for bid, g in self._gates.items():
+                if g["ready"].get(name, 1) is None and now < g["deadline"]:
+                    g["ready"][name] = now
+                    hit.append(bid)
+        return hit
+
+    def trigger_gated(self, wait_minutes):
+        if any(a["status"] in BUSY for a in self.aggregates()):
+            raise Refused("aggregates already in progress")
+        with self._lock:
+            b = self._plan(datetime.now(timezone.utc))
+            self._batches.append(b)
+            self._gates[b[0]] = {"deadline": b[1] + timedelta(minutes=float(wait_minutes)),
+                                 "ready": {d: None for d in set(self.DATASETS.values())}}
+        return {"batch": b[0], "gated": True, "wait_minutes": wait_minutes}
 
     def query_mapping(self):
         return [{"data_warehouse": "mock", "connection": "build_xs", "warehouse": "MOCK_WH_XS", "roles": ["agg_creation_role"]},

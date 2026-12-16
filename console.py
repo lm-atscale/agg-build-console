@@ -29,6 +29,7 @@ import config as CF
 import engine as E
 import history as H
 import modelcheck as MC
+import rolling as RL
 import warehouse as WH
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -55,7 +56,9 @@ class App:
         self.allow_full = bool(getattr(a, "allow_full", False)) and bool(cfg.build["allow_full"])
         self.eng = E.make_engine(a.target, cfg, a.catalog)
         self.wh = WH.make_reader(cfg, self.eng, a.target)
-        self.runs_dir = os.path.join(HERE, "runs", "mock" if a.target == "mock" else cfg.name)
+        self.runs_dir = os.path.join(HERE, "runs", ("mock-rolling" if cfg.rolling["enabled"] else "mock") if a.target == "mock" else cfg.name)
+        self.gate = RL.Gate(self.eng, self.runs_dir) if cfg.rolling["enabled"] else None
+        self._gate = (0, None, None)
         os.makedirs(self.runs_dir, exist_ok=True)
         self.lock = threading.Lock()
         self.confirms = {}          # nonce -> (expiry, preflight)
@@ -80,7 +83,8 @@ class App:
                 "profile": self.cfg.name, "catalog_name": self.eng.catalog_name, "timezone": self.cfg.schedule["timezone"],
                 "fact": {k: self.cfg.fact[k] for k in ("table", "load_ts", "business_date", "grace_s")},
                 "sums_configured": bool(self.cfg.sums_check["command"]), "allow_full": self.allow_full,
-                "mode": self.cfg.build["mode"]}
+                "mode": self.cfg.build["mode"],
+                "rolling": {k: self.cfg.rolling[k] for k in ("enabled", "wait_minutes", "late_after_minutes", "on_late", "main_dataset")}}
 
     def aggregates(self, max_age=3):
         t, v = self._aggs
@@ -106,8 +110,28 @@ class App:
             mon = dict(self.monitor) if self.monitor else None
         if mon:
             mon.pop("timeline", None)
+        gate = None
+        if self.gate is not None and cur:
+            try:
+                gate = self.gate_state(cur, aggs=[a for a in aggs if a.get("batch") == cur])
+            except Exception as e:  # noqa: BLE001
+                gate = {"error": "%s: %s" % (type(e).__name__, str(e)[:200])}
         return {"aggregates": aggs, "building": bool(busy), "busy": [a["label"] for a in busy], "latest_batch": cur,
-                "monitor": mon, "server_utc": now_utc().isoformat()}
+                "monitor": mon, "gate": gate, "server_utc": now_utc().isoformat()}
+
+    def gate_state(self, bid, aggs=None, max_age=3):
+        """The gate of a batch (rolling builds), cached for a few seconds. None for a batch that never gated."""
+        t, b, v = self._gate
+        if v is None or b != bid or time.time() - t > max_age:
+            try:
+                v = self.gate.read(bid, insts=aggs)
+            except E.ApiError as e:
+                if getattr(e, "code", None) == 404:
+                    v = {"batch": bid, "datasets": [], "status": None, "gated": []}
+                else:
+                    raise
+            self._gate = (time.time(), bid, v)
+        return v if v.get("gated") else None
 
     def history(self):
         try:
@@ -159,6 +183,10 @@ class App:
             self._pre = (time.time(), dict(out))
         aggs = self.aggregates(max_age=0)
         out["busy"] = [a["label"] for a in aggs if a["status"] in E.BUSY]
+        if self.gate is not None:
+            cur = self.live().get("gate")
+            if cur and cur.get("parked"):
+                out["busy"] = out["busy"] or ["batch %s is waiting for data" % (cur.get("batch") or "")[:8]]
         out["can_trigger"] = self.armed and not out["busy"] and not out.get("error")
         if out["can_trigger"]:
             nonce = secrets.token_urlsafe(16)
@@ -175,6 +203,8 @@ class App:
         out = {"checked_utc": now_utc().isoformat(), "target": self.target}
         try:
             out["catalog"] = self.eng.catalog(refresh=True)
+            if self.gate is not None:
+                out["rolling"] = self._rolling_check()
             if self.target == "mock":
                 today = date.today()
                 days = [{"d": (today - timedelta(days=k)).isoformat(), "n": n} for k, n in ((3, 120), (1, 400), (0, 2_000_000))]
@@ -200,6 +230,21 @@ class App:
                 out["window"] = None
         except Exception as e:  # noqa: BLE001
             out["error"] = "%s: %s" % (type(e).__name__, str(e)[:300])
+        return out
+
+    def _rolling_check(self):
+        """rolling.enabled: the deployed model must flag the datasets the console signals; otherwise a gated batch builds
+        at once and the console would wait for signals that do nothing."""
+        ro = self.cfg.rolling
+        gated = self.eng.gated_datasets()
+        want = [n for n in [ro["main_dataset"]] + list(ro["datasets"]) if n]
+        missing = [n for n in want if n not in gated]
+        out = {"gated_datasets": gated, "configured": want, "wait_minutes": ro["wait_minutes"]}
+        if not gated:
+            raise E.Refused("rolling.enabled, but no dataset in the deployed model is readiness-gated: set is_readiness_gated: true "
+                            "on the fact datasets (SML catalog version 1.9) and deploy with sml-cli 2026.12 or later, which keeps the flag")
+        if missing:
+            raise E.Refused("rolling: %s not readiness-gated in the deployed model (gated: %s)" % (", ".join(missing), ", ".join(gated)))
         return out
 
     def _similar(self, ndays):
@@ -232,8 +277,14 @@ class App:
         before = self.eng.aggregates()
         t0 = now_utc()
         log("TRIGGER %s build on %s catalog %s" % ("full" if full else "incremental", self.target, pre["catalog"]["name"]))
-        r = self.eng.trigger_full(allowed=True) if full else self.eng.trigger_incremental()
-        rec = {"target": self.target, "catalog": pre["catalog"], "triggered_utc": t0.isoformat(), "batch": r.get("batch"),
+        gated = self.gate is not None and not full
+        if full:
+            r = self.eng.trigger_full(allowed=True)
+        elif gated:
+            r = self.eng.trigger_gated(self.cfg.rolling["wait_minutes"])
+        else:
+            r = self.eng.trigger_incremental()
+        rec = {"target": self.target, "gated": gated, "wait_minutes": self.cfg.rolling["wait_minutes"] if gated else None, "catalog": pre["catalog"], "triggered_utc": t0.isoformat(), "batch": r.get("batch"),
                "build_type": "full" if full else "incremental",
                "latest_load_at_trigger": pre.get("latest_load"), "watermark_before": (pre.get("watermark") or {}).get("value"),
                "preflight": {k: pre.get(k) for k in ("window", "latest_load", "watermark", "checked_utc")},
@@ -262,6 +313,15 @@ class App:
                 mine = [a for a in aggs if bid and a.get("batch") == bid]
                 busy = [a for a in aggs if a["status"] in E.BUSY]
                 seen = seen or bool(mine) or bool(busy)
+                if rec.get("gated") and bid:
+                    try:
+                        g = self.gate_state(bid, aggs=mine, max_age=0)
+                    except Exception:  # noqa: BLE001
+                        g = None
+                    if g:
+                        snap["gate"] = {"status": g["status"], "pending": g["pending"], "waiting": g["waiting"], "released": g["released"]}
+                        with self.lock:
+                            rec["gate"] = g
                 with self.lock:
                     rec["timeline"].append(snap)
                     rec["elapsed_s"] = round(time.time() - t0)
@@ -272,6 +332,13 @@ class App:
                         rec["after"] = {a["label"]: {"status": a["status"], "batch": a["batch"], "rows": a["rows"]} for a in aggs}
                         rec["failed"] = [a["label"] for a in aggs if a["status"] in E.FAILED]
                         rec["outcome"] = "failed aggregates" if rec["failed"] else "finished"
+                        if rec.get("gated"):
+                            g = rec.get("gate") or {}
+                            rec["timed_out"] = g.get("timed_out") or []
+                            if rec["failed"]:
+                                rec["outcome"] = "batch failed (nothing went live)"
+                            elif rec["timed_out"]:
+                                rec["outcome"] = "finished on timeout (%s never signalled)" % ", ".join(rec["timed_out"])
                         rec["done"] = True
                     break
                 if len(rec["timeline"]) % 6 == 0:
@@ -288,6 +355,26 @@ class App:
         log("build %s ended: %s in %s s" % (bid, rec["outcome"], rec.get("wall_s")))
         if self.wh is not None and bid:
             self.start_job("statements", self._fetch_statements, bid)
+
+    def signal(self, body):
+        """Mark a gated dataset ready (or every pending one: 'Build what is ready') in the batch that is waiting now.
+        Changes state: the released aggregates start building. Needs --arm and the batch id the operator saw."""
+        if self.gate is None:
+            raise E.Refused("rolling builds are off (rolling.enabled in the config)")
+        if not self.armed:
+            raise E.Refused("signals are locked: restart the console with --arm")
+        bid = str(body.get("batch") or "")
+        cur = self.live().get("latest_batch")
+        if not bid or bid != cur:
+            raise E.Refused("the batch on screen is not the latest batch: reload and try again")
+        if body.get("all"):
+            res = self.gate.signal_pending(bid, by="console")
+        else:
+            res = [self.gate.signal(bid, str(body.get("dataset") or ""), by="console")]
+        self._gate = (0, None, None)
+        log("SIGNAL %s on batch %s: %s" % ("all pending" if body.get("all") else body.get("dataset"), bid[:8],
+                                           ", ".join("%s%s" % (r["dataset"], "" if r["reached"] else " (reached nothing)") for r in res)))
+        return {"signals": res}
 
     # ---------------------------------------------------------------------------------------- autorefresh.py ------
     def auto(self, hours=24):
@@ -324,14 +411,14 @@ class App:
                 alive = None
         hb = E.parse_ts((st or {}).get("heartbeat_utc"))
         return {"state": st, "alive": alive, "heartbeat_age_s": round((now_utc() - hb).total_seconds()) if hb else None,
-                "loads": jl("loads.jsonl"), "cycles": jl("cycles.jsonl"), "controls": {c: os.path.exists(os.path.join(d, c)) for c in ("PAUSE", "APPROVE", "STOP")},
+                "loads": jl("loads.jsonl"), "cycles": jl("cycles.jsonl"), "controls": {c: os.path.exists(os.path.join(d, c)) for c in ("PAUSE", "APPROVE", "STOP", "KEEP_WAITING")},
                 "hours": hours, "server_utc": now_utc().isoformat()}
 
     def auto_control(self, action, reason=""):
         """Pause, resume or approve one held build: writes or removes a control file the scheduler reads. No engine call."""
         d = os.path.join(self.runs_dir, "auto")
         os.makedirs(d, exist_ok=True)
-        f = {"pause": "PAUSE", "approve": "APPROVE", "resume": "PAUSE"}.get(action)
+        f = {"pause": "PAUSE", "approve": "APPROVE", "resume": "PAUSE", "keep_waiting": "KEEP_WAITING"}.get(action)
         if not f:
             raise E.Refused("unknown action %s" % action)
         path = os.path.join(d, f)
@@ -586,6 +673,8 @@ def make_handler(app, port):
                 p = self.path.split("?")[0]
                 if p == "/api/trigger":
                     return self._send(200, app.trigger(body))
+                if p == "/api/signal":
+                    return self._send(200, app.signal(body))
                 if p == "/api/auto/control":
                     return self._send(200, app.auto_control(str(body.get("action") or ""), str(body.get("reason") or "")))
                 if p == "/api/statements":
@@ -617,7 +706,7 @@ def load_config(a):
     if a.config:
         return CF.load(a.config)
     if a.target == "mock":
-        return CF.mock()
+        return CF.mock(rolling=bool(getattr(a, "mock_rolling", False)))
     raise CF.ConfigError("--config is required for --target live (copy config.example.yml)")
 
 
@@ -625,6 +714,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", help="the environment's config file (required unless --target mock)")
     ap.add_argument("--target", choices=("live", "mock"), default="live")
+    ap.add_argument("--mock-rolling", action="store_true", help="with --target mock: two gated facts (rolling builds)")
     ap.add_argument("--catalog", default=None, help="catalog name (default: catalog.name from the config)")
     ap.add_argument("--arm", action="store_true", help="unlock the trigger button")
     ap.add_argument("--allow-full", action="store_true", help="offer full builds too (also needs build.allow_full in the config)")

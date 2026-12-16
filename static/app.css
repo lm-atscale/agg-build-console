@@ -245,6 +245,16 @@ details.notes p { max-width: 90ch; }
 pre.lines { font-size: var(--t-small); white-space: pre-wrap; background: var(--fill); padding: 8px 10px; border-radius: 8px; margin: 4px 0; }
 .err { color: var(--critical-text); min-height: 1em; }
 .warnbox { background: var(--warning-bg); padding: 10px 14px; margin: 12px 0; border-radius: 10px; }
+.late-box { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; margin-top: 16px; }
+.late-box[hidden], .gate[hidden] { display: none; }
+.late-box { color: var(--warning-text); }
+.late-box button:not(.primary) { background: var(--page); color: var(--ink); }
+.late-box button:not(.primary):hover { background: var(--panel); }
+.gate { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 4px 0 14px; margin-bottom: 10px; border-bottom: 1px solid var(--fill); }
+.gate .gate-head { flex-basis: 100%; }
+.gate .ds { display: inline-flex; align-items: center; gap: 6px; }
+.chart rect.bar.wait { opacity: .35; }
+.gate .ds button { padding: 2px 10px; font-size: var(--t-small); }
 
 /* ------------------------------------------------------------ dialog as a sheet, background dimmed */
 dialog {

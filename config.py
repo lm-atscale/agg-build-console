@@ -32,6 +32,16 @@ DEFAULTS = {
         "allow_full": False,          # full builds (isFullBuild=true) are possible only with this AND --allow-full
         "grace_overrides": {},        # dataset name -> seconds, sent as gracePeriodOverrides on an incremental trigger
     },
+    "rolling": {                      # rolling aggregate builds: the batch waits until each gated dataset is signalled ready
+        "enabled": False,             # true: builds start as gated batches (isDataReady=true); needs is_readiness_gated datasets
+        "wait_minutes": 60,           # waitReadyTime: after this the engine builds everything anyway (whole minutes, at least 1)
+        "late_after_minutes": None,   # a gated dataset not ready this long after the batch parks is late; null = 3/4 of wait_minutes
+        "on_late": "prompt",          # prompt | wait | build: ask the operator, keep waiting, or signal the late datasets now
+        "datasets": {},               # gated dataset name -> {table: DB.SCHEMA.TABLE} the scheduler watches (metadata only) to
+                                      # signal it; the main fact (fact.table) needs no entry; a dataset with no table is
+                                      # signalled from the console (Mark ready) or by the timeout
+        "main_dataset": None,         # the gated dataset name of fact.table (signalled when the scheduler sees its load)
+    },
     "dimensions": {
         "watch": [],                  # DB.SCHEMA.TABLE of the dimension tables to watch (metadata only)
         "on_change": "alert",         # alert | full: what to do when a watched dimension table changes
@@ -174,6 +184,27 @@ def validate(c):
                 raise ConfigError("fact.%s must be a plain column name" % k)
         if c.warehouse["aggregate_schema"] and len(c.warehouse["aggregate_schema"].split(".")) != 2:
             raise ConfigError("warehouse.aggregate_schema must be DB.SCHEMA")
+    ro = c.rolling
+    if ro["enabled"]:
+        if c.build["mode"] == "full":
+            raise ConfigError("rolling.enabled needs build.mode partition or append (gated batches are incremental)")
+        w = ro["wait_minutes"]
+        if not (isinstance(w, int) and not isinstance(w, bool) and w >= 1):
+            raise ConfigError("rolling.wait_minutes must be a whole number of minutes, at least 1")
+        la = ro["late_after_minutes"]
+        if la is not None and not (isinstance(la, (int, float)) and 0 < la < w):
+            raise ConfigError("rolling.late_after_minutes must be above 0 and below rolling.wait_minutes")
+        if ro["on_late"] not in ("prompt", "wait", "build"):
+            raise ConfigError("rolling.on_late must be prompt, wait or build")
+        if not isinstance(ro["datasets"], dict):
+            raise ConfigError("rolling.datasets must map dataset names to {table: DB.SCHEMA.TABLE}")
+        for name, d in ro["datasets"].items():
+            if not isinstance(d, dict) or set(d) - {"table"}:
+                raise ConfigError("rolling.datasets.%s takes only table" % name)
+            if d.get("table"):
+                c.table_parts(d["table"])
+        if ro["main_dataset"] is not None and not isinstance(ro["main_dataset"], str):
+            raise ConfigError("rolling.main_dataset must be the gated dataset name of fact.table")
     n = c.schedule["night"]
     if not (isinstance(n, (list, tuple)) and len(n) == 2 and 0 <= n[0] < n[1] <= 24):
         raise ConfigError("schedule.night must be [start_hour, end_hour)")
@@ -194,14 +225,19 @@ def load(path):
     return validate(c)
 
 
-def mock():
-    """Built-in settings for --target mock: no engine, no warehouse, no customer data."""
-    c = Config(_merge(DEFAULTS, {
+def mock(rolling=False):
+    """Built-in settings for --target mock: no engine, no warehouse, no customer data. rolling=True: two gated facts
+    (fact_sales, the main fact, and fact_returns, signalled from the console or by the timeout)."""
+    over = {
         "name": "mock",
         "catalog": {"name": "sales_incr", "model": "sales"},
         "build": {"grace_overrides": {"fact_sales": 3600}},
         "fact": {"table": "DEMO_DB.SALES.FACT_SALES", "load_ts": "LOADED_AT", "business_date": "SALE_DATE"},
         "schedule": {"timezone": "Europe/London"},
-    }))
+    }
+    if rolling:
+        over["name"] = "mock-rolling"
+        over["rolling"] = {"enabled": True, "wait_minutes": 10, "main_dataset": "fact_sales", "datasets": {"fact_returns": {}}}
+    c = Config(_merge(DEFAULTS, over))
     c["_path"] = None
     return validate(c)

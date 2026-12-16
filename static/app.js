@@ -52,6 +52,7 @@ function chip(level, text) { return `<span class="chip ${level}">${esc(text)}</s
 function statusChip(st) {
   const s = (st || "").toLowerCase();
   if (["active"].includes(s)) return chip("good", s);
+  if (s === "done") return chip("busy", "built, waiting to go live");
   if (["inprogress", "in_progress", "new", "pending", "building", "running", "queued", "done"].includes(s)) return chip("busy", s);
   if (["failed", "error", "cancelled", "canceled", "blocked"].includes(s)) return chip("critical", s);
   return chip("neutral", s || "none");
@@ -170,10 +171,11 @@ function gantt(el, aggs, opts = {}) {
   rows.forEach((a, i) => {
     const y = T + i * rowH, s = Date.parse(a.start), e = a.end ? Date.parse(a.end) : now;
     const live = !a.end, fail = ["failed", "error", "cancelled", "canceled"].includes((a.status || "").toLowerCase());
+    const waiting = (a.status || "").toLowerCase() === "new";   // a gated batch sets a start time on instances that still wait
     const bx = x(s), bw = Math.max(2, x(e) - bx);
     g += `<text x="${L - 8}" y="${y + 15}" text-anchor="end">${esc(String(a.label).slice(0, 34))}</text>`;
-    g += `<rect class="bar ${live ? "live" : ""} ${fail ? "fail" : ""}" x="${bx}" y="${y + 4}" width="${bw}" height="${rowH - 8}" rx="3"/>`;
-    g += `<text class="val" x="${bx + bw + 5}" y="${y + 15}">${esc(fmtS((e - s) / 1000))}${fail ? " failed" : live ? " running" : ""}</text>`;
+    g += `<rect class="bar ${live && !waiting ? "live" : ""} ${waiting ? "wait" : ""} ${fail ? "fail" : ""}" x="${bx}" y="${y + 4}" width="${bw}" height="${rowH - 8}" rx="3"/>`;
+    g += `<text class="val" x="${bx + bw + 5}" y="${y + 15}">${esc(fmtS((e - s) / 1000))}${fail ? " failed" : waiting ? " waiting" : live ? " running" : ""}</text>`;
     g += `<rect class="hit" data-tip="${i}" x="0" y="${y}" width="${W}" height="${rowH}"/>`;
   });
   if (rows.some((a) => !a.end)) g += `<line class="now" x1="${x(now)}" x2="${x(now)}" y1="${T - 6}" y2="${H - 22}"/>`;
@@ -198,6 +200,8 @@ async function loadStatus() {
   const mb = $("mode-badge");
   mb.textContent = ({ partition: "partition incremental", append: "append incremental", full: "full builds" })[s.mode] || "builds";
   mb.title = "build.mode in the config; confirmed against the model with --check-model";
+  const ro = s.rolling || {};
+  if (ro.enabled) { mb.textContent += " · rolling"; mb.title += `. Rolling builds: each build is a gated batch that waits up to ${ro.wait_minutes} min for every gated dataset`; }
   const lb = $("lock-badge");
   lb.textContent = s.armed ? "trigger armed" : "trigger locked";
   lb.className = "badge" + (s.armed && s.target === "live" ? " armed" : "");
@@ -258,12 +262,13 @@ $("btn-trigger").addEventListener("click", async () => {
       <div>Target</div><div><b>${esc(S.status.target)}</b> · ${esc(S.status.host)}</div>
       <div>Catalog</div><div><b>${esc(c.name)}</b> <span class="mono">${esc(c.id)}</span></div>
       <div>Model</div><div>${esc(c.model)} <span class="mono">${esc(c.model_id)}</span></div>
-      <div>Build type</div><div><b>incremental</b> (isFullBuild=false), ${Object.keys(S.status.grace || {}).length ? "grace " + Object.entries(S.status.grace).map(([k, v]) => `${v} s on ${esc(k)}`).join(", ") : "model grace periods"}</div>
+      <div>Build type</div><div><b>incremental${(S.status.rolling || {}).enabled ? ", gated" : ""}</b> (isFullBuild=false${(S.status.rolling || {}).enabled ? `, isDataReady=true, waits up to ${S.status.rolling.wait_minutes} min` : ""}), ${Object.keys(S.status.grace || {}).length ? "grace " + Object.entries(S.status.grace).map(([k, v]) => `${v} s on ${esc(k)}`).join(", ") : "model grace periods"}</div>
       <div>Watermark</div><div>${esc((p.watermark || {}).value || "–")}</div>
       <div>Latest load</div><div>${esc(p.latest_load || "–")}</div>
       <div>Expected window</div><div>${w ? `<b>${w.days} business day(s), ${esc(w.from)} to ${esc(w.to)}</b>; ${fmtN(w.lines)} lines, ${fmtN(w.late_lines)} late` : "not known on this target"}</div>
       <div>Similar past run</div><div>${sim ? `${esc(sim.source)}: ${sim.days} days, ${fmtS(sim.duration_s)}, ${fmtGB(sim.gb)}` : "none"}</div>
     </div>
+    ${(S.status.rolling || {}).enabled ? `<div class="warnbox">Rolling build: the batch waits until each gated dataset (${esc(((p.rolling || {}).gated_datasets || []).join(", "))}) is marked ready, here or by the scheduler, or until ${S.status.rolling.wait_minutes} min pass. Nothing goes live until the whole batch ends, and one failed aggregate fails the whole batch.</div>` : ""}
     ${w && w.days > (S.status.alerts || {}).window_days ? `<div class="warnbox">This build rewrites ${w.days} business days. Expect it to take longer and read more than a normal hourly build.</div>` : ""}`;
   $("dlg-typed").value = ""; $("dlg-go").disabled = true; $("dlg-err").textContent = "";
   $("dlg-full-row").hidden = !S.status.allow_full; $("dlg-full").checked = false; dlgMode();
@@ -295,6 +300,42 @@ $("dlg-form").addEventListener("submit", async (e) => {
 $("dlg-cancel").addEventListener("click", (e) => { e.preventDefault(); dlg.close(); });
 $("btn-check").addEventListener("click", () => loadPreflight(true));
 
+// ---------------------------------------------------------------- rolling builds: the gate of the latest batch
+function renderGate(G, err) {
+  const el = $("live-gate");
+  if (!G) { el.hidden = !err; el.innerHTML = err ? `<span class="err">gate: ${esc(err)}</span>` : ""; return; }
+  el.hidden = false;
+  const armed = S.status && S.status.armed;
+  const head = G.parked
+    ? `<b>Waiting for data.</b> ${G.inst_waiting} aggregate(s) not started, ${G.inst_started} building or built.${G.built_waiting.length ? ` ${G.built_waiting.length} built, waiting to go live with the rest.` : ""}`
+    : G.ended ? `<b>Gated batch ${esc(G.status)}.</b>${G.timed_out.length ? ` Built on the timeout for ${esc(G.timed_out.join(", "))} (never marked ready).` : ""}`
+    : `<b>Gate released.</b> Building; nothing goes live until every aggregate has built.`;
+  const fail = G.failed.length ? " " + chip("critical", `${G.failed.join(", ")} failed: the whole batch will fail and nothing in it goes live`) : "";
+  const ds = G.datasets.filter((d) => d.gated).map((d) => {
+    const lvl = d.timed_out ? "warning" : d.status === "NotReady" ? "neutral" : "good";
+    const txt = d.timed_out ? `${d.name}: timed out` : d.status === "NotReady" ? `${d.name}: not ready` : `${d.name}: ready${d.signalled_by ? " (" + d.signalled_by + " " + fmtT(d.signalled_utc, false, true) + ")" : ""}`;
+    const btn = G.parked && d.status === "NotReady" && armed ? ` <button data-ds="${esc(d.name)}">Mark ready</button>` : "";
+    return `<span class="ds">${chip(lvl, txt)}${btn}</span>`;
+  }).join("");
+  const all = G.parked && G.pending.length > 1 && armed ? ` <button id="btn-gate-all" class="primary">Build what is ready</button>` : "";
+  el.innerHTML = `<div class="gate-head">${head}${fail}</div>${ds}${all}`;
+  el.querySelectorAll("button[data-ds]").forEach((b) => b.addEventListener("click", () => gateSignal({ dataset: b.dataset.ds }, G.batch)));
+  const ba = $("btn-gate-all");
+  if (ba) ba.addEventListener("click", () => gateSignal({ all: true }, G.batch));
+}
+async function gateSignal(what, batch) {
+  const msg = what.all
+    ? "Mark every pending dataset ready now? Their aggregates build with the data that is there, and the batch then goes live."
+    : `Mark ${what.dataset} ready now? Its aggregates build with the data that is there now.`;
+  if (!confirm(msg)) return;
+  try {
+    const r = await api("/api/signal", Object.assign({ batch }, what));
+    const miss = r.signals.filter((s) => !s.reached).map((s) => s.dataset);
+    if (miss.length) alert("The signal for " + miss.join(", ") + " reached no waiting batch.");
+  } catch (e) { alert(e.message); }
+  pollLive(true); loadAuto();
+}
+
 // ---------------------------------------------------------------- live
 async function pollLive(once) {
   clearTimeout(S.pollT);
@@ -305,7 +346,7 @@ async function pollLive(once) {
     $("live-state").innerHTML = chip("critical", "engine: " + e.message);
   }
   const m = S.live && S.live.monitor;
-  const fast = S.live && (S.live.building || (m && !m.done));
+  const fast = S.live && (S.live.building || (m && !m.done) || (S.live.gate && S.live.gate.parked));
   if (S.wasBuilding && !fast) { loadHistory(); loadPreflight(false); }
   S.wasBuilding = fast;
   S.pollT = setTimeout(pollLive, fast ? 4000 : 20000);
@@ -315,11 +356,14 @@ function renderLive() {
   const batch = (m && !m.done && m.batch) || L.latest_batch;
   const inBatch = L.aggregates.filter((a) => a.batch === batch);
   let st;
-  if (L.building) st = chip("busy", `building: ${L.busy.length} aggregate(s) in progress`) + ` <span class="muted small">batch ${short(batch)}</span>`;
+  const G = L.gate && !L.gate.error && L.gate.batch === batch ? L.gate : null;
+  if (G && G.parked) st = chip("info", `waiting for data: ${G.pending.length} of ${G.gated.length} gated dataset(s)`) + ` <span class="muted small">batch ${short(batch)}</span>`;
+  else if (L.building) st = chip("busy", `building: ${L.busy.length} aggregate(s) in progress`) + ` <span class="muted small">batch ${short(batch)}</span>`;
   else st = chip("good", "idle") + ` <span class="muted small">latest batch ${short(batch)}</span>`;
   if (m) st += ` <span class="small">· console run ${esc(m.outcome)}${m.elapsed_s != null ? ", " + fmtS(m.wall_s || m.elapsed_s) : ""}</span>`;
   st += ` <span class="muted small">· polled ${fmtT(L.server_utc, false)}</span>`;
   $("live-state").innerHTML = st;
+  renderGate(G, L.gate && L.gate.error);
   gantt($("live-gantt"), inBatch, { title: "Aggregates of batch " + short(batch), sub: "One bar per aggregate, from the engine's materialization start and end.", empty: "No aggregate in this batch has started yet." });
   $("live-table").innerHTML = table([
     { h: "Aggregate", f: (a) => esc(a.label) },
@@ -512,6 +556,13 @@ function renderAuto() {
     tile("Last decision", dec.action ? esc(dec.action) : "–", dec.reason ? esc(dec.reason) + (dec.window ? ` · window ${dec.window.days} d from ${esc(dec.window.from)}` : "") : "") +
     tile("Last automatic build", lastB.auto_no ? "A" + lastB.auto_no + " " + esc(lastB.outcome || "") : "–",
       lastB.auto_no ? `${fmtT(lastB.triggered_utc, false)} · ${fmtS(lastB.wall_s)} · load to fresh ${fmtS(lastB.load_to_fresh_s)} · sums ${esc(lastB.sums_result || "–")}` : "none yet");
+  const late = st.late;
+  $("late-box").hidden = !(late && running);
+  if (late) {
+    $("late-text").innerHTML = `<b>${esc(late.text)}.</b> Keep waiting: the batch builds when it arrives, or on its own at ${fmtHM(late.deadline_utc)}. Build what is ready: mark ${esc(late.pending.join(", "))} ready now; the batch builds with the data that is there and goes live.`;
+    $("btn-late-build").dataset.batch = late.batch;
+    $("btn-late-wait").disabled = !!c.KEEP_WAITING;
+  }
   $("btn-auto-approve").disabled = !held || !!c.APPROVE;
   $("btn-auto-approve").hidden = !held;
   $("btn-auto-approve").title = held ? held.reason : "no build is held";
@@ -528,7 +579,9 @@ function renderAuto() {
   $("btn-cycles-all").hidden = allCyc.length <= 8;
   const actChip = (x) => x.event === "decision"
     ? chip(x.action === "build" ? "good" : x.action === "hold" ? "warning" : x.action === "would build" ? "info" : "neutral", x.action)
-    : x.event === "build" ? chip(x.outcome === "finished" ? "good" : "critical", "build " + (x.outcome || ""))
+    : x.event === "build" ? chip(String(x.outcome).startsWith("finished on timeout") ? "warning" : x.outcome === "finished" ? "good" : "critical", "build " + (x.outcome || ""))
+    : x.event === "late" ? chip("warning", "late: " + (x.pending || []).join(", "))
+    : x.event === "gate_failure" ? chip("critical", "failed while waiting: " + (x.failed || []).join(", "))
     : chip(x.event === "gap" || x.event === "no_load" ? "warning" : "neutral", x.event);
   const detail = (x) => x.reason || (x.event === "build" ? `A${x.auto_no} batch ${short(x.batch)} · ${fmtS(x.wall_s)} · load to fresh ${fmtS(x.load_to_fresh_s)} · sums ${x.sums || "–"}`
     : x.event === "gap" ? `laptop slept or process suspended for ${fmtS(x.seconds)} (${x.during})`
@@ -554,11 +607,13 @@ function renderStatusLine(a, st, c, running, hbOld, lastB, wmStamp, fresh) {
   else if (!a.state) { lvl = "neutral"; main = "The automatic refresh has not run on this target yet."; }
   else if (!running) { lvl = "critical"; main = "The automatic refresh is not running."; sub.push(`Last heartbeat ${fmtS(a.heartbeat_age_s)} ago.`); }
   else if (st.alert && st.alert.level === "critical") { lvl = "critical"; main = esc(st.alert.text); }
+  else if (st.late) { lvl = "warning"; main = esc(st.late.text) + "."; sub.push("Choose below: keep waiting, or build what is ready."); }
+  else if (/^waiting for data/.test(phase)) { lvl = "busy"; main = `Gated batch waiting for data since ${fmtHM(st.phase_since_utc)}${st.gate && st.gate.batch === st.batch && (st.gate.pending || []).length ? ": " + esc(st.gate.pending.join(", ")) + " not ready yet" : ""}.`; }
   else if (/build|watch|verif/.test(phase)) { lvl = "busy"; main = `Building now, since ${fmtHM(st.phase_since_utc)}${phase === "building" ? "" : " (" + esc(st.phase) + ")"}.`; }
   else if (st.held) { lvl = "warning"; main = "A build is held and waits for your approval."; sub.push(esc(st.held.reason || "")); }
   else if (c.PAUSE) { lvl = "warning"; main = "Automatic refresh is paused."; if (st.pause_reason) sub.push("Reason: " + esc(st.pause_reason) + "."); }
   else if (st.alert) { lvl = "warning"; main = esc(st.alert.text); }
-  else if (lastB.outcome && lastB.outcome !== "finished") { lvl = "warning"; main = `Last automatic build ${esc(lastB.outcome)}.`; }
+  else if (lastB.outcome && !String(lastB.outcome).startsWith("finished")) { lvl = "warning"; main = `Last automatic build ${esc(lastB.outcome)}.`; }
   else {
     lvl = "good";
     main = (upTo ? upTo + "." : "Up to date.") + (lastB.load_to_fresh_s != null ? ` Fresh ${fmtS(lastB.load_to_fresh_s)} after the load.` : "");
@@ -623,6 +678,8 @@ async function autoControl(action) {
 $("btn-auto-pause").addEventListener("click", () => autoControl("pause"));
 $("btn-auto-resume").addEventListener("click", () => autoControl("resume"));
 $("btn-auto-approve").addEventListener("click", () => autoControl("approve"));
+$("btn-late-wait").addEventListener("click", () => autoControl("keep_waiting"));
+$("btn-late-build").addEventListener("click", (e) => gateSignal({ all: true }, e.currentTarget.dataset.batch));
 $("btn-cycles-all").addEventListener("click", () => { S.cyclesAll = !S.cyclesAll; renderAuto(); });
 $("auto-hours").addEventListener("change", (e) => { S.autoHours = +e.target.value; loadAuto(); });
 setInterval(loadAuto, 15000);

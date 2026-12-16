@@ -30,6 +30,7 @@ Tested on the built-in mock engine and, read-only, against AtScale on containers
 - [Running it](#running-it)
 - [Safety rules](#safety-rules)
 - [Build types and dimension changes](#build-types-and-dimension-changes)
+- [Rolling builds (several facts, one batch)](#rolling-builds-several-facts-one-batch)
 - [Files](#files)
 
 ## How incremental aggregates work
@@ -275,12 +276,69 @@ The same loop (wait for the load, decide, trigger, follow, verify, record) runs 
 
 Choose the strategy with the data owners first (see [When a dimension table changes](#when-a-dimension-table-changes)).
 
+## Rolling builds (several facts, one batch)
+
+Use rolling builds when a model has several fact tables that load at different times, and you want one build per cycle that
+waits for all of them. Each build is a gated batch: the engine starts it, holds it until every readiness-gated dataset is marked
+ready, and builds whatever is still waiting when `rolling.wait_minutes` runs out.
+
+**What the model needs.** Set `is_readiness_gated: true` on each fact dataset that the batch must wait for (SML catalog
+version 1.9), and deploy with sml-cli 2026.12 or later. An earlier sml-cli drops the flag without an error; the console's
+pre-build check and `--check-model` read the deployed model and refuse to start if the flag is missing.
+
+**Settings.**
+
+```yaml
+rolling:
+  enabled: true
+  wait_minutes: 60            # after this the engine builds everything anyway
+  late_after_minutes: 45      # a gated dataset not ready by then is late (default: 3/4 of wait_minutes)
+  on_late: prompt             # prompt | wait | build
+  main_dataset: fact_sales    # the gated dataset of fact.table: signalled when the scheduler sees its load
+  datasets:
+    fact_returns: {table: SALES_DB.CORE.FACT_RETURNS}   # watched through metadata and signalled when it changes
+    fact_budget: {}                                       # no table: marked ready in the console, or built on the timeout
+```
+
+**How a cycle runs.**
+
+1. Before the main load is due, the scheduler starts a gated batch. It must start first: the engine drops a ready signal that
+   arrives before the batch is waiting.
+2. When the scheduler sees a dataset's table change, and the change has settled, it marks that dataset ready. The aggregates of
+   that dataset build at once.
+3. Built aggregates wait as "built, waiting to go live". They all go live together when the whole batch ends, so queries
+   never mix new and old facts.
+4. If a dataset is still not ready at `late_after_minutes`, `on_late` decides what happens next:
+   - `prompt`: the console shows the operator two choices. **Keep waiting** leaves the batch to finish when the data
+     arrives, or at the timeout. **Build what is ready** marks the late datasets ready now; their aggregates build with
+     the data that is there.
+   - `wait`: the batch waits.
+   - `build`: the scheduler marks the late datasets ready itself.
+5. The batch is recorded like any build. A dataset that nobody marked ready is reported as "built on the timeout". The
+   console keeps its own record of who marked each dataset ready (`runs/<name>/signals.jsonl`). It does not use the
+   engine's status for this, because after a timeout the engine reports every dataset as ready.
+
+**What to expect.**
+
+- While a batch waits, the engine refuses any other build on the model. The trigger button stays locked.
+- If one aggregate in the batch fails, the whole batch fails and nothing in it goes live. The console raises a critical
+  alert as soon as an aggregate fails, so you can decide whether to wait for the other datasets.
+- Gating applies to every aggregate in the batch that reads a gated dataset: user-defined and system-generated alike.
+- A dataset whose aggregates are all blocked is left out of the batch's gate.
+- In the Live build panel, each gated dataset shows as not ready, ready (and who marked it), or timed out. Each one that
+  is not ready has a **Mark ready** button (needs `--arm`).
+- Manual builds from the console are gated when `rolling.enabled` is true. Full builds are never gated.
+
+Try it with no engine: `python console.py --target mock --mock-rolling` and `python autorefresh.py --target mock --mock-rolling --arm`
+(the two mock engines are separate, so use the console's Trigger and Mark ready buttons to watch a gate on its own).
+
 ## Files
 
 | File | What it does |
 |---|---|
 | `config.py`, `config.example.yml` | Settings per environment and their checks |
-| `engine.py` | AtScale v1 calls, the catalog guard, the incremental and full triggers, the mock engine |
+| `engine.py` | AtScale v1 calls, the catalog guard, the incremental, gated and full triggers, dataset readiness, the mock engine |
+| `rolling.py` | Reads a gated batch, marks datasets ready, keeps the console's record of who marked what |
 | `modelcheck.py` | Reads the model's incremental settings, asks you to confirm the build type, and blocks triggers until you do |
 | `warehouse.py` | The warehouse checks as Snowflake SQL (load stamps, rewrite window, metadata, build statements) and the readers |
 | `autorefresh.py` | The scheduler: wait for a load, decide, trigger, follow, verify, record |

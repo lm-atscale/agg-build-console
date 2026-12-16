@@ -45,6 +45,13 @@
         <button id="btn-auto-approve" class="primary" hidden disabled>Approve held build</button>
       </div>
     </div>
+    <div id="late-box" class="warnbox late-box" role="alert" hidden>
+      <div id="late-text"></div>
+      <div class="actions">
+        <button id="btn-late-wait">Keep waiting</button>
+        <button id="btn-late-build" class="primary">Build what is ready</button>
+      </div>
+    </div>
     <div class="panel">
       <div class="sub-head">
         <div class="legend" aria-hidden="true">
@@ -104,6 +111,7 @@
       <div id="live-state" class="state"></div>
     </div>
     <div class="panel">
+      <div id="live-gate" class="gate" hidden></div>
       <div id="live-gantt" class="chart"></div>
       <div id="live-table" class="tablewrap"></div>
     </div>

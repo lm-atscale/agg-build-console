@@ -41,6 +41,7 @@ def profile(eng):
             ph, lg = d.get("physical") or {}, d.get("logical") or {}
             ii = lg.get("incremental-indicator") or None
             sets.append({"dataset": d.get("name"), "immutable": bool(ph.get("immutable")), "incremental": bool(ii),
+                         "gated": bool(ph.get("is-readiness-gated")),
                          "grace_s": (ii or {}).get("grace-period"),
                          "partition_column": ((ii or {}).get("agg-partition") or {}).get("column")})
     aggs = eng.aggregates()
@@ -49,9 +50,13 @@ def profile(eng):
     p = {"catalog": cat["name"], "catalog_id": cat["id"], "model": cat.get("model"), "datasets": sorted(sets, key=lambda s: s["dataset"] or ""),
          "aggregates_incremental": sorted(a["label"] for a in aggs if a.get("incremental")),
          "aggregates_full": sorted(a["label"] for a in aggs if a.get("incremental") is False),
-         "detected_mode": mode}
-    p["fingerprint"] = hashlib.sha256(json.dumps({k: p[k] for k in ("catalog_id", "datasets", "detected_mode")},
-                                                 sort_keys=True).encode()).hexdigest()[:16]
+         "detected_mode": mode, "gated": sorted(s["dataset"] for s in sets if s.get("gated"))}
+    # gated datasets join the fingerprint only when there are any, so confirmations made before rolling support still hold
+    fp = {k: p[k] for k in ("catalog_id", "detected_mode")}
+    fp["datasets"] = [{k: v for k, v in x.items() if k != "gated"} for x in p["datasets"]]
+    if p["gated"]:
+        fp["gated"] = p["gated"]
+    p["fingerprint"] = hashlib.sha256(json.dumps(fp, sort_keys=True).encode()).hexdigest()[:16]
     return p
 
 
@@ -64,6 +69,18 @@ def warnings(p, cfg):
         out.append("not immutable: %s. Aggregates that join these are rebuilt in full every time" % ", ".join(mutable))
     if p["aggregates_full"] and p["detected_mode"] != "full":
         out.append("the engine will NOT build these incrementally: %s" % ", ".join(p["aggregates_full"]))
+    ro = cfg.rolling
+    if ro["enabled"] and not p["gated"]:
+        out.append("rolling.enabled, but no dataset is readiness-gated in the deployed model: gated batches would build at once "
+                   "(set is_readiness_gated: true, SML catalog 1.9, deploy with sml-cli 2026.12 or later)")
+    elif ro["enabled"]:
+        want = [n for n in [ro["main_dataset"]] + list(ro["datasets"]) if n]
+        miss = [n for n in want if n not in p["gated"]]
+        if miss:
+            out.append("rolling: %s not readiness-gated in the deployed model" % ", ".join(miss))
+    elif p["gated"]:
+        out.append("readiness-gated datasets (%s) but rolling.enabled is false: the console starts ordinary batches, which do not wait"
+                   % ", ".join(p["gated"]))
     for s in p["datasets"]:
         if s["incremental"] and s["grace_s"] is not None and s["grace_s"] < 3600:
             out.append("%s has a grace period of %s s: shorter than one hourly load" % (s["dataset"], s["grace_s"]))
@@ -103,10 +120,11 @@ def interactive(eng, cfg, runs_dir, ask=input):
     """Show the profile, ask the person to confirm, record it. Returns an exit code (0 confirmed, 3 not)."""
     p = profile(eng)
     print("\nCatalog %s (%s), model %s" % (p["catalog"], p["catalog_id"], p["model"]))
-    print("\n%-34s %-11s %-10s %-9s %s" % ("dataset", "incremental", "grace s", "immutable", "partition column"))
+    print("\n%-34s %-11s %-10s %-9s %-6s %s" % ("dataset", "incremental", "grace s", "immutable", "gated", "partition column"))
     for s in p["datasets"]:
-        print("%-34s %-11s %-10s %-9s %s" % (s["dataset"], "yes" if s["incremental"] else "-", s["grace_s"] or "-",
-                                            "yes" if s["immutable"] else "no", s["partition_column"] or "-"))
+        print("%-34s %-11s %-10s %-9s %-6s %s" % (s["dataset"], "yes" if s["incremental"] else "-", s["grace_s"] or "-",
+                                                 "yes" if s["immutable"] else "no", "yes" if s.get("gated") else "-",
+                                                 s["partition_column"] or "-"))
     print("\nAggregates built incrementally: %d   rebuilt in full: %d" % (len(p["aggregates_incremental"]), len(p["aggregates_full"])))
     print("\nThe model says: %s builds.   The config says: build.mode %s." % (p["detected_mode"].upper(), cfg.build["mode"]))
     w = warnings(p, cfg)

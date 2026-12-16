@@ -7,6 +7,12 @@ Run by a person (a terminal, Windows Task Scheduler, or a systemd service). Watc
     python autorefresh.py --config my-env.yml --once     # one cycle (wait for the next load, decide, act), then exit
     python autorefresh.py --target mock --arm            # simulated engine and simulated loads (one every --mock-every s)
     python autorefresh.py --selftest                     # offline test of the rules and the cycle on the mock (no network)
+    python autorefresh.py --target mock --mock-rolling --arm   # rolling builds on the mock: two gated facts
+
+Rolling builds (rolling.enabled): each cycle starts a gated batch (isDataReady=true) before the load is due, signals each
+gated dataset into it when its load is seen (metadata only), and when one is late either asks the operator (the console
+offers Keep waiting and Build what is ready), keeps waiting, or signals it at once (rolling.on_late). The batch builds what
+is left when rolling.wait_minutes runs out. Released aggregates go live only when the whole batch ends.
 
 With no warehouse reader in the config, loads are simulated every --local-every seconds (for a test engine).
 
@@ -241,6 +247,7 @@ class Scheduler:
         self.state.update({"target": a.target, "armed": self.armed, "pid": os.getpid(), "started_utc": iso(self.clock()),
                            "rules": RULES, "catalog": None, "phase": "starting", "load_source": self.loads.name})
         self.failures = 0
+        self.mono = time.monotonic       # elapsed time in rolling cycles (the selftest fast-forwards it)
         self.auto_no = len([f for f in os.listdir(self.runs_dir) if f.startswith("auto_") and f.endswith(".json")])
 
     # -------------------------------------------------------------------------- files
@@ -591,7 +598,9 @@ class Scheduler:
             return {}
         return {t: v for t, v in now.items() if seen.get(t) not in (None, v)}
 
-    def build(self, pre, ld, cyc, latest, wm, kind="incremental"):
+    def clear_to_trigger(self, cyc):
+        """Wait out another build and the blackout window, then run the pre-checks. Returns None when a trigger may go
+        ahead, else the updated decision (skip, blocked, or the decision as it stood on STOP)."""
         t_wait = time.monotonic()
         while True:
             busy = [a["label"] for a in self.app.aggregates(max_age=0) if a["status"] in E.BUSY]
@@ -614,6 +623,12 @@ class Scheduler:
             self._append("cycles.jsonl", dict(cyc, event="blocked"))
             log.error("not triggering: %s", cyc["reason"])
             return cyc
+        return None
+
+    def build(self, pre, ld, cyc, latest, wm, kind="incremental"):
+        stop = self.clear_to_trigger(cyc)
+        if stop is not None:
+            return stop
         before = self.app.aggregates(max_age=0)
         t0 = self.clock()
         self.phase("triggering")
@@ -631,12 +646,16 @@ class Scheduler:
         self._write_json(rec_file, rec)
         self.phase("building", batch=rec["batch"], auto_run=self.auto_no)
         rec.update(self.watch(rec["batch"]))
+        return self.finish(rec, rec_file, pre, ld, latest)
+
+    def finish(self, rec, rec_file, pre, ld, latest):
+        """After the batch ends: load-to-fresh time, watermark, verify, alerts, records."""
         rec["done"] = True
         commit = E.parse_ts((ld or {}).get("commit_seen_utc"))
         if rec.get("finished_utc") and commit:
             rec["load_to_fresh_s"] = round((E.parse_ts(rec["finished_utc"]) - commit).total_seconds())
         self._write_json(rec_file, rec)
-        ok = rec["outcome"] == "finished"
+        ok = str(rec["outcome"]).startswith("finished")
         if ok:
             self.state["watermark"] = {"value": latest, "how": "recorded by auto run %d" % self.auto_no, "batch": rec["batch"]}
         self.verify(rec, rec_file, pre)
@@ -658,6 +677,187 @@ class Scheduler:
                                       "outcome": rec["outcome"], "wall_s": rec.get("wall_s"), "load_to_fresh_s": rec.get("load_to_fresh_s"),
                                       "sums": rec.get("sums_result")})
         return rec
+
+    # -------------------------------------------------------------------------- rolling builds (rolling.enabled)
+    def make_probes(self):
+        """Gated datasets the scheduler signals itself, name -> function returning a marker that changes when the dataset
+        loads (metadata only). The main fact uses the load source; others use rolling.datasets.<name>.table."""
+        ro, out = self.cfg.rolling, {}
+        if ro["main_dataset"]:
+            out[ro["main_dataset"]] = lambda: (self.loads.meta() or {}).get("last_altered")
+        wh = self.app.wh
+        for name, d in ro["datasets"].items():
+            if d.get("table") and wh is not None:
+                out[name] = (lambda t=d["table"]: next(iter(wh.dims_meta([t]).values()), None))
+        return out
+
+    def rolling_cycle(self):
+        """One rolling cycle: start a gated batch before the load is due, signal each gated dataset when its load is seen,
+        prompt (or act) when one is late, then record the batch like any build. Returns the record, a decision, or 'stop'."""
+        ro = self.cfg.rolling
+        wait_m = ro["wait_minutes"]
+        late_s = float(ro["late_after_minutes"] or wait_m * 0.75) * 60
+        # 1. primed: the batch must already be waiting when the load lands, because a signal sent earlier is lost
+        if self.live_loads:
+            t, how = self.expected_time()
+            if self.state.get("rolling_cycle_for") == iso(t):
+                t += timedelta(hours=1)          # this hour's cycle already ran (its load may never have come)
+            self.phase("primed: gated batch starts before the next load", next_expected_utc=iso(t), schedule_how=how)
+            lead = (t - self.clock()).total_seconds() - RULES["precheck_lead_s"]
+            if lead > 0 and self.wait(lead, "prime") == "stop":
+                return "stop"
+            self.state["rolling_cycle_for"] = iso(t)
+        else:
+            if self.wait(5, "next simulated cycle") == "stop":
+                return "stop"
+        cyc = {"t": iso(self.clock()), "event": "decision", "action": "build", "reason": "rolling: start the gated batch before the load",
+               "warnings": [], "armed": True, "paused": False, "build_type": "gated", "busy": []}
+        stop = self.clear_to_trigger(cyc)
+        if stop is not None:
+            self.state["last_decision"] = stop
+            return stop
+        pre = self.app._preflight()
+        if pre.get("error"):
+            if "readiness-gated" in pre["error"]:
+                self.pause(pre["error"])
+                return cyc
+            raise RuntimeError("preflight: %s" % pre["error"])
+        # 2. baselines: the last load each probe recorded, else the table as it is now
+        probes = self.make_probes()
+        seen_before = self.state.get("rolling_seen") or {}
+        last = (self.state.get("last_load") or {}).get("last_altered")
+        base = {}
+        for n, f in probes.items():
+            if n == ro["main_dataset"] and last:
+                base[n] = last
+            elif seen_before.get(n):
+                base[n] = seen_before[n]
+            else:
+                try:
+                    base[n] = f()
+                except Exception as e:  # noqa: BLE001
+                    log.warning("cannot read %s's table: %s", n, str(e)[:200])
+                    base[n] = None
+        base_rows = (self.state.get("last_load") or {}).get("row_count")
+        wm = self.watermark() if self.live_loads else (self.state.get("watermark") or {"value": None, "how": "no build yet"})
+        before = self.app.aggregates(max_age=0)
+        t0 = self.clock()
+        self.phase("triggering")
+        r = self.app.eng.trigger_gated(wait_m)
+        bid = r.get("batch")
+        self.auto_no += 1
+        log.warning("TRIGGER gated batch %s on %s %s (waits up to %d min for %s)", bid, self.target, pre["catalog"]["name"], wait_m,
+                    ", ".join((pre.get("rolling") or {}).get("gated_datasets") or []))
+        rec = {"target": self.target, "catalog": pre["catalog"], "triggered_utc": iso(t0), "batch": bid, "auto": True,
+               "build_type": "gated", "gated": True, "wait_minutes": wait_m, "auto_no": self.auto_no, "trigger_by": "autorefresh.py",
+               "decision": {k: cyc.get(k) for k in ("action", "reason", "warnings")}, "load": None, "watermark_before": wm.get("value"),
+               "preflight": {k: pre.get(k) for k in ("window", "latest_load", "watermark", "checked_utc", "rolling")},
+               "before": {a["label"]: {"status": a["status"], "batch": a["batch"], "instance": a["instance"]} for a in before},
+               "signals": [], "late": None, "done": False, "outcome": "running"}
+        rec_file = os.path.join(self.runs_dir, "auto_%s.json" % t0.strftime("%Y%m%d_%H%M%S"))
+        self._write_json(rec_file, rec)
+        self._append("cycles.jsonl", dict(cyc, batch=bid))
+        self.state["last_decision"] = cyc
+        # 3. the gate
+        self.state["gate"], self.state["late"] = None, None
+        self.phase("waiting for data", batch=bid, auto_run=self.auto_no)
+        t_start, prompted, failed_alerted, settle, ld, g = self.mono(), False, False, {}, None, None
+        while True:
+            if self.mono() - t_start > wait_m * 60 + RULES["build_timeout_s"]:
+                rec["outcome"] = "timeout"
+                break
+            if self.wait(self.a.poll, "gated batch") == "stop":
+                rec["outcome"] = "stopped while the batch waits (the batch continues on the engine)"
+                break
+            try:
+                g = self.app.gate.read(bid)
+            except Exception as e:  # noqa: BLE001
+                log.warning("gate read failed: %s", str(e)[:200])
+                continue
+            self.state["gate"] = {k: g.get(k) for k in ("batch", "status", "waiting", "released", "pending", "gated", "failed",
+                                                        "built_waiting", "timed_out", "checked_utc")}
+            self.state["gate"]["datasets"] = [{k: d.get(k) for k in ("name", "status", "signalled_by", "signalled_utc", "timed_out")}
+                                              for d in g["datasets"] if d.get("gated")]
+            if g["ended"]:
+                break
+            if g["failed"] and not failed_alerted:
+                failed_alerted = True
+                txt = ("auto run %d: %s failed while the batch waits; one failure fails the whole gated batch, so nothing in it "
+                       "will go live" % (self.auto_no, ", ".join(g["failed"])))
+                log.error(txt)
+                self.state["alert"] = {"level": "critical", "text": txt, "t": iso(self.clock()), "source": "rolling"}
+                self._append("cycles.jsonl", {"t": iso(self.clock()), "event": "gate_failure", "batch": bid, "failed": g["failed"]})
+            if not g["parked"]:
+                self.phase("building (gate released)", batch=bid, auto_run=self.auto_no)
+                continue
+            for name, f in probes.items():           # a load seen on two polls in a row (settled) is signalled
+                if name not in g["pending"]:
+                    continue
+                try:
+                    cur = f()
+                except Exception as e:  # noqa: BLE001
+                    log.warning("cannot read %s's table: %s", name, str(e)[:200])
+                    continue
+                if cur is None or cur == base.get(name):
+                    continue
+                if settle.get(name) != cur:
+                    settle[name] = cur
+                    continue
+                sig = self.app.gate.signal(bid, name, by="scheduler", gate=g)
+                rec["signals"].append(sig)
+                self.state["rolling_seen"] = dict(self.state.get("rolling_seen") or {}, **{name: cur})
+                log.info("signalled %s (load seen)%s", name, "" if sig["reached"] else ": WARNING it reached no batch")
+                if name == ro["main_dataset"]:
+                    m = self.loads.meta()
+                    ld = self.record_load({"stamp": self.loads.latest(), "last_altered": m["last_altered"], "row_count": m["row_count"],
+                                           "row_delta": (m["row_count"] or 0) - (base_rows if base_rows is not None else m["row_count"] or 0),
+                                           "commit_seen_utc": iso(self.clock()), "late": prompted})
+                    rec["load"] = ld
+            if self.ctl("KEEP_WAITING"):
+                try:
+                    os.remove(os.path.join(self.dir, "KEEP_WAITING"))
+                except OSError:
+                    pass
+                if rec["late"]:
+                    rec["late"]["choice"] = "keep waiting"
+                self.state["late"] = None
+                log.info("operator chose to keep waiting for %s", ", ".join(g["pending"]))
+            if not prompted and self.mono() - t_start > late_s and g["pending"]:
+                prompted = True
+                rec["late"] = {"t": iso(self.clock()), "pending": g["pending"], "after_min": round(late_s / 60, 1), "policy": ro["on_late"]}
+                txt = "%s not loaded %d min after the gated batch started" % (", ".join(g["pending"]), late_s // 60)
+                self._append("cycles.jsonl", {"t": iso(self.clock()), "event": "late", "batch": bid, "pending": g["pending"], "policy": ro["on_late"]})
+                if ro["on_late"] == "build":
+                    log.warning("%s: building what is ready (rolling.on_late build)", txt)
+                    rec["late"]["choice"] = "build what is ready (policy)"
+                    rec["signals"] += self.app.gate.signal_pending(bid, by="scheduler (late)")
+                elif ro["on_late"] == "prompt":
+                    log.warning("%s: asking the operator", txt)
+                    self.state["late"] = {"t": iso(self.clock()), "batch": bid, "pending": g["pending"], "text": txt,
+                                          "deadline_utc": iso(t0 + timedelta(minutes=wait_m))}
+                    self.state["alert"] = {"level": "warning", "text": txt + ": keep waiting, or build what is ready", "t": iso(self.clock()),
+                                           "source": "rolling"}
+                else:
+                    log.warning("%s: waiting (rolling.on_late wait)", txt)
+        # 4. the batch ended (or we stopped): record it like any build
+        self.state["late"] = None
+        aggs = self.app.aggregates(max_age=0)
+        rec["wall_s"] = round(self.mono() - t_start)
+        if rec["outcome"] == "running":
+            g = g or {}
+            rec["gate"] = g
+            rec["finished_utc"] = iso(self.clock())
+            rec["after"] = {x["label"]: {"status": x["status"], "batch": x["batch"], "rows": x["rows"]} for x in aggs}
+            rec["failed"] = [x["label"] for x in aggs if x["status"] in E.FAILED]
+            rec["timed_out"] = g.get("timed_out") or []
+            if rec["failed"] or g.get("status") == "failed":
+                rec["outcome"] = "batch failed (nothing went live)"
+            elif rec["timed_out"]:
+                rec["outcome"] = "finished on timeout (%s never signalled)" % ", ".join(rec["timed_out"])
+            else:
+                rec["outcome"] = "finished"
+        latest = self.loads.latest()
+        return self.finish(rec, rec_file, pre, ld, latest)
 
     def watch(self, bid):
         t0, seen = time.monotonic(), False
@@ -694,7 +894,7 @@ class Scheduler:
     def verify(self, rec, rec_file, pre):
         """Statements with timing (with a warehouse reader) and a sums check for the rewritten days. A load landing during the check makes the
         result inconclusive, not a mismatch."""
-        if self.target == "mock" or rec["outcome"] != "finished":
+        if self.target == "mock" or not str(rec["outcome"]).startswith("finished"):
             return
         self.phase("verifying", batch=rec["batch"])
         if self.app.wh is not None:
@@ -743,6 +943,15 @@ class Scheduler:
                 self.phase("stopped")
                 return EXIT_OK
             try:
+                if self.app.gate is not None and self.armed and not self.ctl("PAUSE"):
+                    # rolling builds: the batch is started before the load and the load is signalled into it
+                    if self.rolling_cycle() == "stop":
+                        continue
+                    errs = 0
+                    if once:
+                        self.phase("done (once)")
+                        return EXIT_OK
+                    continue
                 held = self.state.get("held")
                 if held and (self.ctl("APPROVE") or in_night(local_now())):
                     log.info("re-checking held build (%s)", "approved" if self.ctl("APPROVE") else "night window")
@@ -904,6 +1113,7 @@ def selftest():
         import history as H
         runs = H.build("mock", tmp, [])["runs"]
         check("history shows auto run 1", any(r.get("source") == "auto run 1" for r in runs))
+        ok = selftest_rolling(check, tmp) and ok
     finally:
         for h in list(log.handlers):
             log.removeHandler(h)
@@ -912,6 +1122,143 @@ def selftest():
         shutil.rmtree(tmp, ignore_errors=True)   # keep the files only when something failed
     print("selftest %s%s" % ("PASSED" if ok else "FAILED", "" if ok else " (files kept in %s)" % tmp))
     return EXIT_OK if ok else EXIT_FAIL
+
+
+def selftest_rolling(check, tmp_root):
+    """Rolling builds on the mock engine: config rules, the gate, and five scheduler cycles (signals, late prompt answered from
+    the console, late policy build, timeout, one failure). The mock builds in real time at 1/20 speed; the clock is faked."""
+    import console as C
+    import rolling as RL
+    bad = [({"wait_minutes": 0}, "wait 0"), ({"on_late": "maybe"}, "on_late"), ({"late_after_minutes": 90}, "late after wait"),
+           ({"datasets": {"x": {"tabel": "A.B.C"}}}, "dataset key")]
+    for over, name in bad:
+        c = CF.mock(rolling=True)
+        c.rolling.update(over)
+        check("rolling config refused: %s" % name, _raises_cfg(lambda: CF.validate(c)))
+    c = CF.mock(rolling=True)
+    c.build["mode"], c.build["allow_full"] = "full", True
+    check("rolling config refused with build.mode full", _raises_cfg(lambda: CF.validate(c)))
+
+    cfg = CF.mock(rolling=True)
+    tmp = os.path.join(tmp_root, "rolling")
+    os.makedirs(tmp, exist_ok=True)
+    app = C.App(SimpleNamespace(target="mock", catalog=None, arm=True, poll=1), cfg)
+    app.runs_dir, app.gate = tmp, RL.Gate(app.eng, tmp)
+    eng = app.eng
+    eng.speed = 0.05
+
+    # the gate on its own
+    check("signal with no batch waiting reaches nothing", eng.signal(eng.DS_IDS["fact_sales"]) == [])
+    b = eng.trigger_gated(1)["batch"]
+    g = app.gate.read(b)
+    check("gated batch parks (%s, waiting %s)" % (g["status"], g["waiting"]), g["parked"] and g["waiting"] == 6 and
+          sorted(g["pending"]) == ["fact_returns", "fact_sales"])
+    check("a second batch is refused while one waits", _raises(lambda: eng.trigger_gated(1)))
+    check("preflight check passes on the mock", not app._preflight().get("error"))
+    check("a dataset outside the gate is refused", _raises(lambda: app.gate.signal(b, "dim_product", by="test")))
+    r = app.gate.signal(b, "fact_sales", by="test")
+    check("signal reaches the waiting batch", r["reached"])
+    check("the same dataset twice is refused", _raises(lambda: app.gate.signal(b, "fact_sales", by="test")))
+    orig_sleep(4.5)
+    st = {x["label"]: x["status"] for x in eng.batch_instances(b)}
+    check("released aggregates built but not live (%s)" % st["agg_day_region"], st["agg_day_region"] == "done"
+          and st["agg_day_product_store"] == "new")
+    app.signal({"batch": b, "all": True})
+    orig_sleep(5)
+    g = app.gate.read(b)
+    check("batch ends and goes live together (%s)" % g["status"], g["ended"] and
+          all(x["status"] == "active" for x in eng.batch_instances(b)) and not g["timed_out"])
+    check("signal log names who signalled", {s["by"] for s in app.gate.signals(b)} == {"test", "console"})
+
+    # the scheduler
+    fake = {"t": time.time()}
+
+    def fsleep(s):
+        fake["t"] += s
+
+    def make(**ro):
+        cfg.rolling.update(ro)
+        a = SimpleNamespace(target="mock", catalog=None, arm=True, poll=30, mock_every=300, local_every=300, mock_late_days=0)
+        sch = Scheduler(a, cfg, app=app, loads=SimLoads(every=300, clock=lambda: fake["t"]), sleep=fsleep)
+        sch.mono = lambda: fake["t"]
+        sch.state.pop("rolling_seen", None)
+
+        def fwait(seconds, why):
+            fsleep(seconds)
+            if why in ("gated batch", "build"):
+                orig_sleep(0.4)
+            return "stop" if sch.ctl("STOP") else "ok"
+        sch.wait = fwait
+        return sch
+
+    def returns_probe(after_calls):
+        n = {"c": 0}
+
+        def f():
+            n["c"] += 1
+            return "v1" if after_calls is not None and n["c"] > after_calls else "v0"
+        return f
+
+    sch = make(on_late="prompt", late_after_minutes=8, wait_minutes=10)
+    sch.make_probes = (lambda base=sch.make_probes: dict(base(), fact_returns=returns_probe(3)))
+    rec = sch.rolling_cycle()
+    check("rolling cycle: both facts signalled by the scheduler (%s)" % rec.get("outcome"), rec.get("outcome") == "finished"
+          and sorted(s["dataset"] for s in rec["signals"]) == ["fact_returns", "fact_sales"] and all(s["reached"] for s in rec["signals"]))
+    check("rolling cycle: main fact load recorded", (rec.get("load") or {}).get("stamp") and sch.state.get("last_stamp"))
+    check("rolling cycle: watermark moved", (sch.state.get("watermark") or {}).get("batch") == rec["batch"])
+
+    sch = make(on_late="prompt", late_after_minutes=4, wait_minutes=10)
+    answered = {}
+
+    def late_hook(base=sch.make_probes):
+        probes = dict(base(), fact_returns=returns_probe(None))
+        inner = probes["fact_returns"]
+
+        def f():
+            late = sch.state.get("late")
+            if late and not answered:
+                answered["prompt"] = dict(late)
+                answered["res"] = app.signal({"batch": late["batch"], "all": True})   # the console's Build what is ready
+            return inner()
+        probes["fact_returns"] = f
+        return probes
+    sch.make_probes = late_hook
+    rec = sch.rolling_cycle()
+    check("late fact: operator prompted (%s)" % (answered.get("prompt") or {}).get("text"),
+          (answered.get("prompt") or {}).get("pending") == ["fact_returns"])
+    check("late fact: Build what is ready from the console finishes the cycle (%s)" % rec.get("outcome"),
+          rec.get("outcome") == "finished" and (rec.get("late") or {}).get("pending") == ["fact_returns"]
+          and any(s["by"] == "console" for s in app.gate.signals(rec["batch"])))
+    check("late fact: prompt cleared after the batch", sch.state.get("late") is None)
+
+    sch = make(on_late="build", late_after_minutes=4, wait_minutes=10)
+    sch.make_probes = (lambda base=sch.make_probes: dict(base(), fact_returns=returns_probe(None)))
+    rec = sch.rolling_cycle()
+    check("late policy build: signals the late fact itself (%s)" % (rec.get("late") or {}).get("choice"),
+          rec.get("outcome") == "finished" and (rec.get("late") or {}).get("choice", "").startswith("build what is ready"))
+
+    sch = make(on_late="wait", late_after_minutes=None, wait_minutes=0.05)
+    sch.make_probes = lambda: {}
+    rec = sch.rolling_cycle()
+    check("no signal: batch builds on the timeout, reported from our own log (%s)" % rec.get("outcome"),
+          str(rec.get("outcome")).startswith("finished on timeout") and sorted(rec.get("timed_out") or []) == ["fact_returns", "fact_sales"])
+
+    sch = make(on_late="prompt", late_after_minutes=8, wait_minutes=10)
+    eng.fail_next = "agg_day_region"
+    sch.make_probes = (lambda base=sch.make_probes: dict(base(), fact_returns=returns_probe(12)))
+    rec = sch.rolling_cycle()
+    check("one failure fails the whole gated batch (%s)" % rec.get("outcome"), rec.get("outcome") == "batch failed (nothing went live)"
+          and len(rec.get("failed") or []) == 6)
+    check("failure alerted while the batch still waited", any(x.get("event") == "gate_failure" for x in sch._jsonl("cycles.jsonl")))
+    return True
+
+
+def _raises_cfg(fn):
+    try:
+        fn()
+    except CF.ConfigError:
+        return True
+    return False
 
 
 orig_sleep = time.sleep
@@ -929,6 +1276,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--config", help="the environment's config file (required unless --target mock or --selftest)")
     ap.add_argument("--target", choices=("live", "mock"), default="live")
+    ap.add_argument("--mock-rolling", action="store_true", help="with --target mock: two gated facts (rolling builds)")
     ap.add_argument("--catalog", default=None, help="catalog name (default: catalog.name from the config)")
     ap.add_argument("--arm", action="store_true", help="trigger incremental builds (default: watch and record only)")
     ap.add_argument("--once", action="store_true")
@@ -949,7 +1297,7 @@ def main():
         print("config error:", e)
         return EXIT_FAIL
     apply_config(cfg)
-    runs_dir = os.path.join(HERE, "runs", "mock" if a.target == "mock" else cfg.name, "auto")
+    runs_dir = os.path.join(HERE, "runs", ("mock-rolling" if cfg.rolling["enabled"] else "mock") if a.target == "mock" else cfg.name, "auto")
     os.makedirs(runs_dir, exist_ok=True)
     log.setLevel(logging.DEBUG)
     fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(message)s", "%Y-%m-%d %H:%M:%S")

@@ -24,6 +24,14 @@ build:
   grace_overrides:                    # dataset -> seconds, sent with every incremental build
     fact_sales: 3600
 
+rolling:                              # rolling builds: one gated batch per cycle that waits for every gated fact (see README)
+  enabled: false                      # needs is_readiness_gated: true on the facts, deployed with sml-cli 2026.12 or later
+  wait_minutes: 60                    # the engine builds whatever still waits after this
+  late_after_minutes: null            # a fact not ready by then is late; null = 3/4 of wait_minutes
+  on_late: prompt                     # prompt (console asks) | wait | build (mark the late facts ready now)
+  main_dataset: null                  # the gated dataset name of fact.table, e.g. fact_sales
+  datasets: {}                        # other gated facts, e.g. {fact_returns: {table: SALES_DB.CORE.FACT_RETURNS}}; {} = no table
+
 dimensions:
   watch: []                           # e.g. [SALES_DB.CORE.DIM_STORE]: last-altered time read before each decision
   on_change: alert                    # alert | full (full needs allow_full)
