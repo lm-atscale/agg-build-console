@@ -1,0 +1,7 @@
+# run output and personal configs never go to git
+runs/
+__pycache__/
+*.pyc
+*.yml
+!config.example.yml
+*.json

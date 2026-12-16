@@ -1,0 +1,67 @@
+# One file per AtScale environment. Copy this file, fill it in, and start the tools with --config <file>.
+# No secrets here: the engine settings name the environment variables that hold the URL and the token.
+
+name: sales-prod                      # label in the UI; runs are written to runs/<name>/
+
+engine:
+  url_env: ATSCALE_SALESPROD_API_URL  # holds the engine host, bare (https://atscale.example.com) or ending in /api
+  # url: https://atscale.example.com  # or give the host here instead
+  token_env: ATSCALE_SALESPROD_API_TOKEN   # holds the AtScale API token (user icon > API Token in Design Center)
+  verify_tls: true                    # false only for a local engine with a self-signed certificate
+
+catalog:
+  name: sales_incr                    # the ONE catalog these tools may read and build
+  id: null                            # optional: pin the catalog id too (GET /v1/catalogs)
+  allow_prefix: false                 # true also allows sales_incr_* (test copies)
+  model: sales                        # model to build; leave null if the catalog has one model
+  model_id: null
+  refuse:                             # never touched, whatever else is set: list your production catalogs
+    - {name: sales_main, id: null}
+
+build:
+  mode: partition                     # partition | append | full; confirm it against the model with --check-model
+  allow_full: false                   # full builds also need --allow-full on the command line
+  grace_overrides:                    # dataset -> seconds, sent with every incremental build
+    fact_sales: 3600
+
+dimensions:
+  watch: []                           # e.g. [SALES_DB.CORE.DIM_STORE]: last-altered time read before each decision
+  on_change: alert                    # alert | full (full needs allow_full)
+
+fact:                                 # the incrementally loaded fact table
+  table: SALES_DB.CORE.FACT_SALES     # DB.SCHEMA.TABLE
+  load_ts: LOADED_AT                  # load timestamp column: the model's incremental indicator
+  business_date: SALE_DATE            # business date column: the day the row belongs to
+  grace_s: 3600                       # the model's grace period on this dataset
+
+warehouse:
+  reader: none                        # none | snowflake | atscale_sample | plugin:<module>:<Class>
+  query_history_db: null              # database for INFORMATION_SCHEMA.QUERY_HISTORY (default: the fact table's)
+  aggregate_schema: null              # DB.SCHEMA where AtScale writes aggregate tables (pre-check that they exist)
+  snowflake:                          # for reader: snowflake. Key-pair auth; nothing secret goes in this file
+    account: null                     # e.g. myorg-myaccount
+    user: null                        # a read-only service user
+    role: null                        # can read the fact table, INFORMATION_SCHEMA and the AtScale user's query history
+    warehouse: null                   # an XS warehouse is enough
+    private_key_env: null             # NAME of the env var holding the path to the private key file
+    private_key_passphrase_env: null  # NAME of the env var holding its passphrase, if any
+  atscale_sample:                     # for reader: atscale_sample (undocumented AtScale route; see the README)
+    connection: null                  # the AtScale warehouse connection name
+    bearer_env: null                  # NAME of the env var holding a session bearer token (not the API token)
+  options: {}                         # settings for a plugin reader
+
+schedule:
+  timezone: Europe/London             # the business's time zone
+  night: [1, 4]                       # held builds run without approval between these hours
+  blackout: null                      # e.g. [[2, 0], [2, 30]]: never trigger in this window
+  main_load_minutes: null             # e.g. [40, 45] if a small feed lands earlier in the hour than the main load
+  default_commit_s: 2700              # seconds past the hour (UTC) the load usually commits, until learned
+  warn_days: 3                        # rewrite window wider than this: build, with a warning
+  hold_days: 14                       # wider than this: hold for the night window or approval
+  hold_lines: 50000000                # more lines than this in the window: hold too
+  sums_lookback_days: 3
+
+sums_check:                           # optional: compare the aggregates with the raw table after each build
+  command: null                       # e.g. ["{python}", "checks/compare.py", "--catalog", "{catalog}", "--since-day", "{since_day}"]
+  cwd: null                           # relative to this file
+  timeout_s: 3600

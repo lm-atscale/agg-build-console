@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Incremental build console</title>
+<link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="viz-root">
+<header>
+  <div class="hdr-row">
+    <div class="title">
+      <h1><span class="cat-name">catalog</span> <span class="h1-sub">incremental build console</span></h1>
+      <div id="hdr-meta" class="muted small">connecting…</div>
+    </div>
+    <div class="hdr-right">
+      <span id="mode-badge" class="badge">…</span>
+      <span id="target-badge" class="badge">…</span>
+      <span id="lock-badge" class="badge">…</span>
+      <span id="clock" class="clock"></span>
+    </div>
+  </div>
+  <nav class="tabs" aria-label="Sections">
+    <a href="#overview" class="tab">Overview</a>
+    <a href="#next" class="tab">Next build</a>
+    <a href="#live" class="tab">Live build</a>
+    <a href="#warehouses" class="tab">Warehouses</a>
+    <a href="#history" class="tab">Run history</a>
+    <a href="#jobs-sec" class="tab">Checks</a>
+  </nav>
+</header>
+
+<main>
+  <section id="overview" class="hero">
+    <div class="hero-top">
+      <div id="status-line" class="status-line neutral" role="status" aria-live="polite">
+        <span class="sl-icon" aria-hidden="true">–</span>
+        <div class="sl-text"><div class="sl-main">Loading…</div><div class="sl-sub"></div></div>
+      </div>
+      <div class="hero-controls">
+        <div class="seg" role="group" aria-label="Automatic refresh">
+          <button id="btn-auto-resume" class="seg-btn">Running</button>
+          <button id="btn-auto-pause" class="seg-btn">Paused</button>
+        </div>
+        <button id="btn-auto-approve" class="primary" hidden disabled>Approve held build</button>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="sub-head">
+        <div class="legend" aria-hidden="true">
+          <span><i class="k-load"></i>Load</span><span><i class="k-late"></i>Load with lines for earlier days</span>
+          <span><i class="k-build"></i>Build, as long as it ran</span><span><i class="k-seen"></i>Load seen by the scheduler</span>
+        </div>
+        <div class="actions">
+          <label class="small muted" for="auto-hours">Show</label>
+          <select id="auto-hours"><option value="12">12 h</option><option value="24" selected>24 h</option><option value="72">3 days</option><option value="168">7 days</option></select>
+        </div>
+      </div>
+      <div class="chart" id="auto-timeline"></div>
+    </div>
+  </section>
+
+  <section id="auto">
+    <div class="sec-head"><h2>Automatic refresh</h2></div>
+    <p id="auto-why" class="why"></p>
+    <div class="panel">
+      <div class="tiles" id="auto-tiles"></div>
+      <div class="sub-head">
+        <h3>Decisions</h3>
+        <button id="btn-cycles-all" class="link small">Show all</button>
+      </div>
+      <div id="auto-cycles" class="tablewrap"></div>
+    </div>
+  </section>
+
+  <section id="next">
+    <div class="sec-head">
+      <h2>Next build</h2>
+      <div class="actions">
+        <button id="btn-check">Run pre-build check</button>
+        <button id="btn-trigger" class="primary" disabled>Trigger incremental build…</button>
+      </div>
+    </div>
+    <p id="next-why" class="why"></p>
+    <div class="panel">
+      <div class="tiles" id="next-tiles"></div>
+      <div class="two">
+        <div>
+          <h3>Business days the next build rewrites</h3>
+          <p class="muted small">Lines loaded after the watermark minus the grace, by business day. The oldest day sets where the build starts deleting and reinserting.</p>
+          <div id="next-days" class="tablewrap"></div>
+        </div>
+        <div>
+          <h3>Past runs with a similar window</h3>
+          <div id="next-similar" class="tablewrap"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <section id="live">
+    <div class="sec-head">
+      <h2>Live build</h2>
+      <div id="live-state" class="state"></div>
+    </div>
+    <div class="panel">
+      <div id="live-gantt" class="chart"></div>
+      <div id="live-table" class="tablewrap"></div>
+    </div>
+  </section>
+
+  <section id="warehouses">
+    <div class="sec-head">
+      <h2>Warehouses</h2>
+      <div class="actions">
+        <label class="small muted" for="wh-hours">Builds in the last</label>
+        <select id="wh-hours"><option value="24" selected>24 h</option><option value="72">3 days</option><option value="168">7 days</option></select>
+      </div>
+    </div>
+    <p id="wh-why" class="why"></p>
+    <div class="panel">
+      <div class="tiles" id="wh-tiles"></div>
+      <div class="cols2">
+        <div>
+          <h3>Query mapping now</h3>
+          <div id="wh-mapping" class="tablewrap"></div>
+        </div>
+        <div>
+          <h3>What the builds used</h3>
+          <div id="wh-usage" class="tablewrap"></div>
+        </div>
+      </div>
+      <details class="notes"><summary>About these numbers</summary><p class="muted small">
+        Mapping: read from the engine's warehouse connections (Design Center, Query Mapping), refreshed every 10 minutes.
+        Usage: from each build's own Snowflake statements in the run history (INSERTs write the aggregate rows, DELETEs clear
+        the days being rewritten). Busy time counts overlapping statements once. Credits are estimates from warehouse size and
+        busy time; "if resumed" adds the 60-second minimum a suspended warehouse bills when a build wakes it. A build is flagged
+        when its INSERTs ran on a warehouse other than today's Aggregate build mapping, for example after the mapping changed.
+      </p></details>
+    </div>
+  </section>
+
+  <section id="history">
+    <div class="sec-head">
+      <h2>Run history</h2>
+      <div class="actions">
+        <label class="small muted" for="hist-n">Charts</label>
+        <select id="hist-n"><option value="10" selected>Last 10 runs</option><option value="20">Last 20 runs</option><option value="0">All runs</option></select>
+        <label class="small check"><input type="checkbox" id="chk-engine"> Show other engine batches</label>
+        <button id="btn-reload">Reload</button>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="multiples">
+        <div class="chart" id="ch-duration"></div>
+        <div class="chart" id="ch-days"></div>
+        <div class="chart" id="ch-gb"></div>
+      </div>
+      <div id="hist-table" class="tablewrap"></div>
+      <div id="detail" class="detail"></div>
+      <details class="notes"><summary>About these numbers</summary><p id="hist-note" class="muted small"></p></details>
+    </div>
+  </section>
+
+  <section id="jobs-sec">
+    <div class="sec-head"><h2>Background checks</h2></div>
+    <div class="panel"><div id="jobs" class="tablewrap"></div></div>
+  </section>
+</main>
+
+<div id="tip" class="tip" role="tooltip"></div>
+
+<dialog id="dlg">
+  <form method="dialog" id="dlg-form">
+    <h2 id="dlg-title">Start an incremental build?</h2>
+    <div id="dlg-body"></div>
+    <label id="dlg-full-row" class="confirm-label" hidden><input type="checkbox" id="dlg-full"> Full build instead: rebuild every aggregate from the fact table</label>
+    <label class="confirm-label">Type <b class="mono" id="dlg-want">catalog</b> to confirm
+      <input id="dlg-typed" autocomplete="off" spellcheck="false">
+    </label>
+    <p id="dlg-err" class="err"></p>
+    <div class="dlg-actions">
+      <button value="cancel" id="dlg-cancel">Cancel</button>
+      <button id="dlg-go" class="danger" value="go" disabled>Start incremental build</button>
+    </div>
+  </form>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>
