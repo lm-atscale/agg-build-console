@@ -790,6 +790,13 @@ class Scheduler:
             if not g["parked"]:
                 self.phase("building (gate released)", batch=bid, auto_run=self.auto_no)
                 continue
+            try:                                     # ready calls recorded before or since the batch started
+                for sig in self.app.gate.replay(bid, gate=g):
+                    rec["signals"].append(sig)
+                    log.info("signalled %s (ready call from %s)%s", sig["dataset"], sig.get("ready_utc"),
+                             "" if sig["reached"] else ": WARNING it reached no batch")
+            except Exception as e:  # noqa: BLE001
+                log.warning("ready replay failed: %s", str(e)[:200])
             for name, f in probes.items():           # a load seen on two polls in a row (settled) is signalled
                 if name not in g["pending"]:
                     continue
@@ -841,6 +848,11 @@ class Scheduler:
                     log.warning("%s: waiting (rolling.on_late wait)", txt)
         # 4. the batch ended (or we stopped): record it like any build
         self.state["late"] = None
+        if g and g.get("ended"):
+            try:
+                self.app.gate.close(bid, rec["triggered_utc"], g.get("gated"))
+            except Exception as e:  # noqa: BLE001
+                log.warning("ready close failed: %s", str(e)[:200])
         aggs = self.app.aggregates(max_age=0)
         rec["wall_s"] = round(self.mono() - t_start)
         if rec["outcome"] == "running":
@@ -1250,6 +1262,54 @@ def selftest_rolling(check, tmp_root):
     check("one failure fails the whole gated batch (%s)" % rec.get("outcome"), rec.get("outcome") == "batch failed (nothing went live)"
           and len(rec.get("failed") or []) == 6)
     check("failure alerted while the batch still waited", any(x.get("event") == "gate_failure" for x in sch._jsonl("cycles.jsonl")))
+
+    # ready calls: recorded with no batch waiting, replayed by the next gated batch, one record releases one batch
+    c = CF.mock(rolling=True)
+    c.rolling["ready_max_age_minutes"] = 0
+    check("rolling config refused: ready_max_age_minutes 0", _raises_cfg(lambda: CF.validate(c)))
+    app.gate = RL.Gate(eng, tmp, cfg.rolling)
+    check("ready call for a dataset the config does not name is refused",
+          _raises(lambda: RL.record_ready(tmp, cfg.rolling, "dim_product", "etl")))
+    orig_sleep(3)
+    r = app.ready({"dataset": "fact_returns", "by": "etl"})
+    check("ready call with no batch waiting is kept (%s)" % r["next"], not r["applied"] and
+          [x["dataset"] for x in app.gate.ready_records() if x["usable"]] == ["fact_returns"])
+    sch = make(on_late="wait", late_after_minutes=None, wait_minutes=10)
+    sch.make_probes = (lambda base=sch.make_probes: dict(base(), fact_returns=returns_probe(None)))
+    rec = sch.rolling_cycle()
+    byds = {x["dataset"]: x["by"] for x in rec.get("signals") or []}
+    check("next gated batch replays the ready call (%s; %s)" % (rec.get("outcome"), byds), rec.get("outcome") == "finished"
+          and byds.get("fact_returns") == "etl (ready call)" and byds.get("fact_sales") == "scheduler")
+    used = {x["dataset"]: x for x in app.gate.ready_records()}
+    check("the ready call is used by that batch only", used["fact_returns"]["used_by"] == rec["batch"] and not used["fact_returns"]["usable"])
+
+    b = eng.trigger_gated(1)["batch"]
+    r = app.ready({"dataset": "fact_returns", "by": "etl"})
+    check("ready call while a batch waits is signalled at once (%s)" % r["next"], r["applied"] and
+          app.gate.read(b)["pending"] == ["fact_sales"])
+    app.gate.signal(b, "fact_sales", by="test")
+    r = app.ready({"dataset": "fact_sales", "by": "etl late"})
+    check("ready call while the batch builds is kept for now", not r["applied"])
+    orig_sleep(5)
+    app.gate.close(b, app.gate.signals(b)[0]["t"][:19], ["fact_returns", "fact_sales"])
+    used = {x["dataset"]: x for x in app.gate.ready_records()}
+    check("a ready call that arrived while the batch ran belongs to it (%s)" % used["fact_sales"].get("how"),
+          used["fact_sales"]["used_by"] == b)
+
+    RL.record_ready(tmp, cfg.rolling, "fact_returns", "etl")
+    rp = os.path.join(tmp, "ready.json")
+    with open(rp, encoding="utf-8") as f:
+        d = json.load(f)
+    d["fact_returns"]["t"] = (datetime.now(timezone.utc) - timedelta(hours=3)).isoformat()
+    with open(rp, "w", encoding="utf-8") as f:
+        json.dump(d, f)
+    b = eng.trigger_gated(1)["batch"]
+    sent = app.gate.replay(b)
+    used = {x["dataset"]: x for x in app.gate.ready_records()}
+    check("an old ready call expires and releases nothing", sent == [] and used["fact_returns"]["used_by"] == "expired"
+          and sorted(app.gate.read(b)["pending"]) == ["fact_returns", "fact_sales"])
+    app.gate.signal_pending(b, by="test")
+    orig_sleep(5)
     return True
 
 

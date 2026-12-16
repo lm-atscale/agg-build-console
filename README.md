@@ -297,7 +297,8 @@ rolling:
   main_dataset: fact_sales    # the gated dataset of fact.table: signalled when the scheduler sees its load
   datasets:
     fact_returns: {table: SALES_DB.CORE.FACT_RETURNS}   # watched through metadata and signalled when it changes
-    fact_budget: {}                                       # no table: marked ready in the console, or built on the timeout
+    fact_budget: {}                                       # no table: a ready call, Mark ready in the console, or the timeout
+  ready_max_age_minutes: 60   # a ready call older than this when a batch could use it is ignored (default: wait_minutes)
 ```
 
 **How a cycle runs.**
@@ -317,6 +318,35 @@ rolling:
 5. The batch is recorded like any build. A dataset that nobody marked ready is reported as "built on the timeout". The
    console keeps its own record of who marked each dataset ready (`runs/<name>/signals.jsonl`). It does not use the
    engine's status for this, because after a timeout the engine reports every dataset as ready.
+
+**Ready calls from the load process.** The load job can say "this fact has landed" itself, at any time, without
+knowing whether a batch is waiting yet. The console records the call; a batch waiting for that fact now uses it at once,
+and otherwise the next gated batch to start replays it as soon as it parks. This avoids the lost-signal trap: the engine
+drops a ready signal that arrives before the batch is waiting, but a ready call is kept. Two ways to make the call:
+
+```
+python console.py --config sales-prod.yml --ready fact_budget --by budget_load --note "load 2026-12-16 06:00"
+```
+
+needs no running console and no engine: it only writes `runs/<name>/ready.json`. Or, from the machine the console runs on:
+
+```
+curl -X POST http://127.0.0.1:8765/api/ready -H "X-Console: 1" -H "Content-Type: application/json" \
+     -d '{"dataset": "fact_budget", "by": "budget_load"}'
+```
+
+The console signals at once only when started with `--arm`; the scheduler (armed) replays calls on every poll of a
+waiting batch. Rules:
+
+- One call releases one batch. A call that arrives while a batch is already building counts for that batch, not the
+  next one.
+- A call older than `ready_max_age_minutes` when a batch could use it expires, so an old load never releases a later
+  batch before that batch's own load.
+- Only datasets named in `rolling.main_dataset` or `rolling.datasets` are accepted. Add a fact the scheduler cannot
+  watch as `name: {}`.
+- If both a ready call and the table watch cover the same fact, the first one signals; the other is then marked used.
+- `GET /api/ready` lists the calls and which batch used each. The Live build panel shows calls not used yet, and a fact
+  released by a call shows `<who> (ready call)`.
 
 **What to expect.**
 
@@ -338,7 +368,7 @@ Try it with no engine: `python console.py --target mock --mock-rolling` and `pyt
 |---|---|
 | `config.py`, `config.example.yml` | Settings per environment and their checks |
 | `engine.py` | AtScale v1 calls, the catalog guard, the incremental, gated and full triggers, dataset readiness, the mock engine |
-| `rolling.py` | Reads a gated batch, marks datasets ready, keeps the console's record of who marked what |
+| `rolling.py` | Reads a gated batch, marks datasets ready, keeps the console's record of who marked what, keeps and replays ready calls |
 | `modelcheck.py` | Reads the model's incremental settings, asks you to confirm the build type, and blocks triggers until you do |
 | `warehouse.py` | The warehouse checks as Snowflake SQL (load stamps, rewrite window, metadata, build statements) and the readers |
 | `autorefresh.py` | The scheduler: wait for a load, decide, trigger, follow, verify, record |

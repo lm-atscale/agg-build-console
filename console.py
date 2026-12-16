@@ -57,7 +57,7 @@ class App:
         self.eng = E.make_engine(a.target, cfg, a.catalog)
         self.wh = WH.make_reader(cfg, self.eng, a.target)
         self.runs_dir = os.path.join(HERE, "runs", ("mock-rolling" if cfg.rolling["enabled"] else "mock") if a.target == "mock" else cfg.name)
-        self.gate = RL.Gate(self.eng, self.runs_dir) if cfg.rolling["enabled"] else None
+        self.gate = RL.Gate(self.eng, self.runs_dir, cfg.rolling) if cfg.rolling["enabled"] else None
         self._gate = (0, None, None)
         os.makedirs(self.runs_dir, exist_ok=True)
         self.lock = threading.Lock()
@@ -100,8 +100,8 @@ class App:
             self._inst = (time.time(), v)
         return v
 
-    def live(self):
-        aggs = self.aggregates()
+    def live(self, fresh=False):
+        aggs = self.aggregates(max_age=0 if fresh else 3)
         busy = [a for a in aggs if a["status"] in E.BUSY]
         batches = sorted({a["batch"] for a in aggs if a.get("batch")}, key=lambda b: min(
             (a["start"] or "~") for a in aggs if a.get("batch") == b))
@@ -113,11 +113,12 @@ class App:
         gate = None
         if self.gate is not None and cur:
             try:
-                gate = self.gate_state(cur, aggs=[a for a in aggs if a.get("batch") == cur])
+                gate = self.gate_state(cur, aggs=[a for a in aggs if a.get("batch") == cur], max_age=0 if fresh else 3)
             except Exception as e:  # noqa: BLE001
                 gate = {"error": "%s: %s" % (type(e).__name__, str(e)[:200])}
+        ready = [r for r in self.gate.ready_records() if r["usable"]] if self.gate is not None else []
         return {"aggregates": aggs, "building": bool(busy), "busy": [a["label"] for a in busy], "latest_batch": cur,
-                "monitor": mon, "gate": gate, "server_utc": now_utc().isoformat()}
+                "monitor": mon, "gate": gate, "ready_calls": ready, "server_utc": now_utc().isoformat()}
 
     def gate_state(self, bid, aggs=None, max_age=3):
         """The gate of a batch (rolling builds), cached for a few seconds. None for a batch that never gated."""
@@ -318,6 +319,14 @@ class App:
                         g = self.gate_state(bid, aggs=mine, max_age=0)
                     except Exception:  # noqa: BLE001
                         g = None
+                    if g and g.get("parked") and self.armed:
+                        try:
+                            for sig in self.gate.replay(bid, gate=g):
+                                rec.setdefault("signals", []).append(sig)
+                                log("SIGNAL %s on batch %s from a ready call%s" % (sig["dataset"], bid[:8], "" if sig["reached"] else " (reached nothing)"))
+                                self._gate = (0, None, None)
+                        except Exception as e:  # noqa: BLE001
+                            log("ready replay failed: %s" % str(e)[:200])
                     if g:
                         snap["gate"] = {"status": g["status"], "pending": g["pending"], "waiting": g["waiting"], "released": g["released"]}
                         with self.lock:
@@ -335,6 +344,10 @@ class App:
                         if rec.get("gated"):
                             g = rec.get("gate") or {}
                             rec["timed_out"] = g.get("timed_out") or []
+                            try:
+                                self.gate.close(bid, rec["triggered_utc"], g.get("gated"))
+                            except Exception:  # noqa: BLE001
+                                pass
                             if rec["failed"]:
                                 rec["outcome"] = "batch failed (nothing went live)"
                             elif rec["timed_out"]:
@@ -355,6 +368,26 @@ class App:
         log("build %s ended: %s in %s s" % (bid, rec["outcome"], rec.get("wall_s")))
         if self.wh is not None and bid:
             self.start_job("statements", self._fetch_statements, bid)
+
+    def ready(self, body):
+        """A load process says a gated dataset's data has landed. Recorded first (no --arm needed); if a gated batch is
+        waiting for that dataset now and the console is armed, it is signalled at once, otherwise the batch waiting next
+        (started by the scheduler or the console) uses it."""
+        if self.gate is None:
+            raise E.Refused("rolling builds are off (rolling.enabled in the config)")
+        rec = RL.record_ready(self.runs_dir, self.cfg.rolling, str(body.get("dataset") or ""), body.get("by") or "ready call",
+                              body.get("note"))
+        log("READY call for %s by %s" % (rec["dataset"], rec["by"]))
+        out = {"recorded": rec, "signals": [], "applied": False}
+        if self.armed:
+            cur = self.live(fresh=True).get("gate")
+            if cur and cur.get("parked"):
+                out["signals"] = self.gate.replay(cur["batch"])
+                self._gate = (0, None, None)
+                out["applied"] = any(x["dataset"] == rec["dataset"] for x in out["signals"])
+        out["next"] = ("signalled to batch %s" % out["signals"][0]["batch"][:8] if out["applied"] else
+                       "kept: the next gated batch uses it if it starts within %d min" % (self.gate.max_age_s // 60))
+        return out
 
     def signal(self, body):
         """Mark a gated dataset ready (or every pending one: 'Build what is ready') in the batch that is waiting now.
@@ -652,6 +685,8 @@ def make_handler(app, port):
                 if p == "/api/jobs":
                     with app.lock:
                         return self._send(200, sorted(app.jobs.values(), key=lambda j: j["started_utc"], reverse=True)[:20])
+                if p == "/api/ready":
+                    return self._send(200, app.gate.ready_records() if app.gate is not None else [])
                 if p == "/api/monitor":
                     with app.lock:
                         return self._send(200, {k: v for k, v in (app.monitor or {}).items() if k != "file"})
@@ -675,6 +710,8 @@ def make_handler(app, port):
                     return self._send(200, app.trigger(body))
                 if p == "/api/signal":
                     return self._send(200, app.signal(body))
+                if p == "/api/ready":
+                    return self._send(200, app.ready(body))
                 if p == "/api/auto/control":
                     return self._send(200, app.auto_control(str(body.get("action") or ""), str(body.get("reason") or "")))
                 if p == "/api/statements":
@@ -719,6 +756,10 @@ def main():
     ap.add_argument("--arm", action="store_true", help="unlock the trigger button")
     ap.add_argument("--allow-full", action="store_true", help="offer full builds too (also needs build.allow_full in the config)")
     ap.add_argument("--check-model", action="store_true", help="show how the model's aggregates are built, confirm it, then exit")
+    ap.add_argument("--ready", metavar="DATASET", help="record that DATASET's load has landed (rolling builds), then exit; "
+                    "a waiting or the next gated batch uses it. Needs no running console and no engine")
+    ap.add_argument("--by", default="ready call", help="with --ready: who says so, e.g. the load job's name")
+    ap.add_argument("--note", default=None, help="with --ready: free text kept with the record, e.g. the load id")
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--poll", type=int, default=10, help="seconds between aggregate polls while a build runs")
     ap.add_argument("--no-browser", action="store_true")
@@ -727,6 +768,22 @@ def main():
     ap.add_argument("--currency", default="", help="label for --credit-price, e.g. EUR")
     a = ap.parse_args()
     H.COST["price"], H.COST["currency"] = a.credit_price, a.currency
+    if a.ready:
+        try:
+            cfg = load_config(a)
+            if not cfg.rolling["enabled"]:
+                raise E.Refused("rolling builds are off (rolling.enabled in the config)")
+            runs = os.path.join(HERE, "runs", ("mock-rolling" if cfg.rolling["enabled"] else "mock") if a.target == "mock" else cfg.name)
+            r = RL.record_ready(runs, cfg.rolling, a.ready, a.by, a.note)
+            print("recorded: %s ready at %s (by %s)%s" % (r["dataset"], r["t"], r["by"],
+                  "; replaces an unused record from %s" % r["replaced"] if r.get("replaced") else ""))
+            return 0
+        except E.Refused as e:
+            print("REFUSED:", e)
+            return 3
+        except CF.ConfigError as e:
+            print("config error:", e)
+            return 1
     try:
         cfg = load_config(a)
         app = App(a, cfg)

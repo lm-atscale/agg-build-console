@@ -301,9 +301,11 @@ $("dlg-cancel").addEventListener("click", (e) => { e.preventDefault(); dlg.close
 $("btn-check").addEventListener("click", () => loadPreflight(true));
 
 // ---------------------------------------------------------------- rolling builds: the gate of the latest batch
-function renderGate(G, err) {
+function renderGate(G, err, R) {
   const el = $("live-gate");
-  if (!G) { el.hidden = !err; el.innerHTML = err ? `<span class="err">gate: ${esc(err)}</span>` : ""; return; }
+  const calls = (R || []).length ? `<div class="gate-calls">Not used yet: ready call${R.length > 1 ? "s" : ""} for ${R.map((r) =>
+    esc(`${r.dataset} (${r.by} ${fmtT(r.t, false, true)})`)).join(", ")}. The next batch to wait for the dataset uses it; a call that arrives while a batch builds counts for that batch.</div>` : "";
+  if (!G) { el.hidden = !err && !calls; el.innerHTML = (err ? `<span class="err">gate: ${esc(err)}</span>` : "") + calls; return; }
   el.hidden = false;
   const armed = S.status && S.status.armed;
   const head = G.parked
@@ -318,7 +320,7 @@ function renderGate(G, err) {
     return `<span class="ds">${chip(lvl, txt)}${btn}</span>`;
   }).join("");
   const all = G.parked && G.pending.length > 1 && armed ? ` <button id="btn-gate-all" class="primary">Build what is ready</button>` : "";
-  el.innerHTML = `<div class="gate-head">${head}${fail}</div>${ds}${all}`;
+  el.innerHTML = `<div class="gate-head">${head}${fail}</div>${ds}${all}${calls}`;
   el.querySelectorAll("button[data-ds]").forEach((b) => b.addEventListener("click", () => gateSignal({ dataset: b.dataset.ds }, G.batch)));
   const ba = $("btn-gate-all");
   if (ba) ba.addEventListener("click", () => gateSignal({ all: true }, G.batch));
@@ -363,7 +365,7 @@ function renderLive() {
   if (m) st += ` <span class="small">· console run ${esc(m.outcome)}${m.elapsed_s != null ? ", " + fmtS(m.wall_s || m.elapsed_s) : ""}</span>`;
   st += ` <span class="muted small">· polled ${fmtT(L.server_utc, false)}</span>`;
   $("live-state").innerHTML = st;
-  renderGate(G, L.gate && L.gate.error);
+  renderGate(G, L.gate && L.gate.error, L.ready_calls);
   gantt($("live-gantt"), inBatch, { title: "Aggregates of batch " + short(batch), sub: "One bar per aggregate, from the engine's materialization start and end.", empty: "No aggregate in this batch has started yet." });
   $("live-table").innerHTML = table([
     { h: "Aggregate", f: (a) => esc(a.label) },

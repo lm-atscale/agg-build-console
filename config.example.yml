@@ -31,6 +31,7 @@ rolling:                              # rolling builds: one gated batch per cycl
   on_late: prompt                     # prompt (console asks) | wait | build (mark the late facts ready now)
   main_dataset: null                  # the gated dataset name of fact.table, e.g. fact_sales
   datasets: {}                        # other gated facts, e.g. {fact_returns: {table: SALES_DB.CORE.FACT_RETURNS}}; {} = no table
+  ready_max_age_minutes: null         # a ready call older than this when a batch could use it is ignored; null = wait_minutes
 
 dimensions:
   watch: []                           # e.g. [SALES_DB.CORE.DIM_STORE]: last-altered time read before each decision

@@ -41,6 +41,7 @@ DEFAULTS = {
                                       # signal it; the main fact (fact.table) needs no entry; a dataset with no table is
                                       # signalled from the console (Mark ready) or by the timeout
         "main_dataset": None,         # the gated dataset name of fact.table (signalled when the scheduler sees its load)
+        "ready_max_age_minutes": None,  # a ready call older than this when a batch could use it is ignored; null = wait_minutes
     },
     "dimensions": {
         "watch": [],                  # DB.SCHEMA.TABLE of the dimension tables to watch (metadata only)
@@ -203,6 +204,9 @@ def validate(c):
                 raise ConfigError("rolling.datasets.%s takes only table" % name)
             if d.get("table"):
                 c.table_parts(d["table"])
+        ma = ro["ready_max_age_minutes"]
+        if ma is not None and not (isinstance(ma, (int, float)) and not isinstance(ma, bool) and ma > 0):
+            raise ConfigError("rolling.ready_max_age_minutes must be a number of minutes above 0")
         if ro["main_dataset"] is not None and not isinstance(ro["main_dataset"], str):
             raise ConfigError("rolling.main_dataset must be the gated dataset name of fact.table")
     n = c.schedule["night"]
