@@ -1,12 +1,13 @@
-# Incremental build console
+# Aggregate build console
 
-For: anyone running hourly incremental aggregate builds on AtScale who wants to see, and prove, that each build is fast, cheap and exact.
+For: anyone who builds AtScale aggregates after each data load, full, incremental or rolling, and wants to see, and prove, that each build is on time, cheap and exact.
 
 The console is a local web page plus a scheduler (`autorefresh.py`). Together they:
 
-- watch the fact table for each load to land
-- work out which business days the next incremental build will rewrite, and hold an unusually large rewrite for approval
-- read the model to learn how its aggregates are built (partition incremental, append incremental or full), and have you confirm that before anything can trigger
+- watch the fact tables for each load to land
+- read the model to learn how its aggregates are built (full, append incremental or partition incremental), and have you confirm that before anything can trigger
+- before an incremental build, work out which business days it will rewrite, and hold an unusually large rewrite for approval
+- for a model with several fact tables, run rolling builds: one batch per cycle that waits for every fact before anything goes live
 - trigger the build through the public AtScale v1 API and follow every aggregate to the end
 - check the refreshed aggregates against the raw table
 - record each build's time, rows written, data read, warehouse and estimated credits
@@ -15,7 +16,7 @@ The console is a local web page plus a scheduler (`autorefresh.py`). Together th
 
 *Overview, on the demo data in `demo/`. Yellow bars are loads (height = lines; pink = the load holds lines for earlier days). White bars below are AtScale builds (width = how long it ran). Two builds in a row rewrote 29 business days because one load carried four lines dated four weeks back.*
 
-Tested on the built-in mock engine and, read-only, against AtScale on containers. The Snowflake reader (`reader: snowflake`) is new and not yet tested against a live account.
+Tested on the built-in mock engine, read-only against AtScale on containers, and with live incremental and rolling builds on a local AtScale engine. The Snowflake reader (`reader: snowflake`) is new and not yet tested against a live account.
 
 ## Contents
 
@@ -35,7 +36,7 @@ Tested on the built-in mock engine and, read-only, against AtScale on containers
 
 ## How incremental aggregates work
 
-Read this first if you have not set up an incremental model before. The console only makes sense against this behaviour.
+Read this first if you have not set up an incremental model before. Skip it if you run only full builds.
 
 **The incremental indicator.** In the model, the fact dataset names an incremental indicator column and a grace period. Use the load timestamp, the time the row landed in the warehouse. An incremental build reads only rows whose indicator is newer than the newest value the previous build saw, minus the grace period. The grace covers loads that commit late. It also means each build re-reads the previous build's last load.
 
@@ -60,13 +61,25 @@ This is why the console works out the rewrite window before each build. It holds
 
 ## What the data and model must have
 
-Check these with the data owners before the first build:
+What you need depends on the build type. Run `--check-model` first ([below](#confirm-the-build-type-before-the-first-build)): it reads the model and says which type it gives. Check the rest with the data owners before the first build.
 
-1. **An incrementally loaded fact table.** New and changed rows are appended or merged with a load timestamp that is set when the row lands. A table that is truncated and reloaded, or rebuilt by a view over changing sources, is not suited to incremental builds.
-2. **The load timestamp on every fact dataset.** Every fact dataset the aggregates read, and every query dataset built on one, names that column as its incremental indicator, with a grace period.
+**Every build type:**
+
+1. **A deployed model and an API token.** The model is on AtScale on containers. The token's user has `aggregates_manage` (to trigger builds) and `aggregates_view` (to follow them).
+2. **A load timestamp on the fact table.** A column set when each row lands. The console uses it to see each load and to keep its check queries bounded.
+3. **Every fact key present in its dimension.** Load dimension rows before the fact rows that use them, or add stub rows for unknown keys. Otherwise the aggregate totals and the raw-table check disagree.
+
+**Full builds** need nothing more in the model. Every build rebuilds every aggregate, so truncate-and-reload tables and dimensions that change in place are fine. Each build costs about as much as the first. The console needs `build.allow_full: true` in the config and `--allow-full` on the command line.
+
+**Incremental builds (append or partition)** also need:
+
+1. **An incrementally loaded fact table.** New and changed rows are appended or merged with the load timestamp. A table that is truncated and reloaded, or rebuilt by a view over changing sources, needs full builds.
+2. **The load timestamp on every fact dataset.** Every fact dataset the aggregates read, and every query dataset built on one, names that column as its incremental indicator, with a grace of at least one load interval.
 3. **Immutable dimensions.** Every dataset an aggregate joins is marked `immutable: true`, including key-only joins and every table in a snowflaked chain.
 4. **A plan for dimension changes,** below.
-5. **Every fact key present in its dimension.** Load dimension rows before the fact rows that use them, or add stub rows for unknown keys, so every fact row joins its dimensions.
+5. **For partition mode:** a business date column as the aggregate partition column, and the partition setting in [Settings to apply](#settings-to-apply). Use it when lines can arrive late or change.
+
+**Rolling builds (several facts)** also need `is_readiness_gated: true` on each fact to wait for, deployed with sml-cli 2026.12 or later. The console gates incremental builds only. See [Rolling builds](#rolling-builds-several-facts-one-batch).
 
 ### When a dimension table changes
 

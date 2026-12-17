@@ -1,5 +1,5 @@
 "use strict";
-// Incremental build console front end. Talks only to this console's own /api on 127.0.0.1. No tokens here.
+// Aggregate build console front end. Talks only to this console's own /api on 127.0.0.1. No tokens here.
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));

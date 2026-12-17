@@ -1,4 +1,4 @@
-"""AtScale engine access for the incremental build console: catalog guard, aggregates, instances, trigger.
+"""AtScale engine access for the aggregate build console: catalog guard, aggregates, instances, trigger.
 
 Settings come from a config file (config.py). Tokens are read in-process from the environment variable the config
 names (Windows: the user's registry value first, so a fresh variable works without a new shell), sent only in the

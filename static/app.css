@@ -1,4 +1,4 @@
-/* Incremental build console.
+/* Aggregate build console.
    Design: an hourly control room for one catalog. Apple principles: clarity (one question first: is the data fresh?),
    deference (chrome stays quiet, the timeline is the one bold element), depth (one translucent header, grouped panels).
    Colour carries meaning only: teal = loads arriving, indigo = builds, red = late lines or failure (status, always with an

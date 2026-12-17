@@ -1,4 +1,4 @@
-"""Incremental build console: trigger, watch and review incremental aggregate builds on one AtScale catalog. Local web app.
+"""Aggregate build console: trigger, watch and review aggregate builds (full, incremental or rolling) on one AtScale catalog. Local web app.
 
     python console.py --config my-env.yml          # read-only: watch, pre-build check, history. Trigger button locked.
     python console.py --config my-env.yml --arm    # trigger unlocked (still click + confirm + typed catalog name)
